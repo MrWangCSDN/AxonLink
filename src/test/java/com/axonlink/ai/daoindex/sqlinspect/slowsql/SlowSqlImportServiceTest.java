@@ -74,7 +74,7 @@ class SlowSqlImportServiceTest {
                 .build();
         jdbc = new JdbcTemplate(database);
         new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
-                new org.springframework.core.io.ClassPathResource("db/daoindex/V97__dii_slow_sql_ai_report.sql"))
+                new org.springframework.core.io.ClassPathResource("db/daoindex/V100__dii_slow_sql_ai_report.sql"))
                 .execute(database);
         jdbc.execute("CREATE TABLE dii_slow_sql ("
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY, service_name VARCHAR(128) NOT NULL,"

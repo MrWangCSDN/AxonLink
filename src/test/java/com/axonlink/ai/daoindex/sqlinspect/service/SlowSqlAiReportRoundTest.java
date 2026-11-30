@@ -51,7 +51,7 @@ class SlowSqlAiReportRoundTest {
         new ResourceDatabasePopulator(
                 new ClassPathResource("db/daoindex/V22__dii_slow_sql_v2.sql"),
                 new ClassPathResource("db/daoindex/V23__dii_slow_sql_collect_filter.sql"),
-                new ClassPathResource("db/daoindex/V97__dii_slow_sql_ai_report.sql")).execute(db);
+                new ClassPathResource("db/daoindex/V100__dii_slow_sql_ai_report.sql")).execute(db);
         var jdbc = new JdbcTemplate(db);
         for (String column : List.of("optimize_status", "optimized_round", "reappeared_round")) {
             jdbc.execute("ALTER TABLE dii_slow_sql ADD COLUMN " + column + " VARCHAR(20)");
