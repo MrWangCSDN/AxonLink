@@ -39,9 +39,7 @@ public class DaoIndexAnalysisProperties {
      */
     private int concurrentReuseMinutes = 5;
     private Export export = new Export();
-    private Schedule schedule = new Schedule();
     private BatchTrigger batchTrigger = new BatchTrigger();
-    private Batch batch = new Batch();
     private Rating rating = new Rating();
     private Whitelist whitelist = new Whitelist();
     private Er er = new Er();
@@ -74,14 +72,8 @@ public class DaoIndexAnalysisProperties {
     public Export getExport() { return export; }
     public void setExport(Export export) { this.export = export; }
 
-    public Schedule getSchedule() { return schedule; }
-    public void setSchedule(Schedule schedule) { this.schedule = schedule; }
-
     public BatchTrigger getBatchTrigger() { return batchTrigger; }
     public void setBatchTrigger(BatchTrigger batchTrigger) { this.batchTrigger = batchTrigger; }
-
-    public Batch getBatch() { return batch; }
-    public void setBatch(Batch batch) { this.batch = batch; }
 
     public Rating getRating() { return rating; }
     public void setRating(Rating rating) { this.rating = rating; }
@@ -92,84 +84,13 @@ public class DaoIndexAnalysisProperties {
     public Er getEr() { return er; }
     public void setEr(Er er) { this.er = er; }
 
-    /**
-     * 定时任务配置。
-     * <p>本模块两条 {@code @Scheduled} 方法都会在执行前检查 {@link #enabled}，
-     * 设为 {@code false} 即可临时屏蔽规则批量 + LLM 回填两条 cron。
-     * <p>cron 表达式（{@link #dailyCron} / {@link #dailyLlmCron}）由 yml 注入到 {@code @Scheduled}
-     * 注解的 SpEL 表达式中；这里同时保留字段以便代码内引用与未来扩展（动态调度等）。
-     */
-    public static class Schedule {
-        /** 定时任务总开关，默认开启。 */
-        private boolean enabled = true;
-        /** 规则引擎 + EXPLAIN 批量巡检 cron，默认每天 01:00:00。 */
-        private String dailyCron = "0 0 1 * * ?";
-        /** LLM 批量回填 cron，默认每天 02:00:00。 */
-        private String dailyLlmCron = "0 0 2 * * ?";
-        /** LLM 回填单次最多处理的 item 数（兜底防爆）。 */
-        private int dailyLlmMaxItems = 2000;
-
-        public boolean isEnabled() { return enabled; }
-        public void setEnabled(boolean enabled) { this.enabled = enabled; }
-        public String getDailyCron() { return dailyCron; }
-        public void setDailyCron(String dailyCron) { this.dailyCron = dailyCron; }
-        public String getDailyLlmCron() { return dailyLlmCron; }
-        public void setDailyLlmCron(String dailyLlmCron) { this.dailyLlmCron = dailyLlmCron; }
-        public int getDailyLlmMaxItems() { return dailyLlmMaxItems; }
-        public void setDailyLlmMaxItems(int n) { this.dailyLlmMaxItems = n; }
-    }
-
-    /**
-     * 手动触发巡检任务的口令保护配置。
-     *
-     * <p>对应 yml：{@code dao-index-analysis.batch-trigger.token}
-     * <p>{@link com.axonlink.ai.daoindex.controller.DaoIndexController#triggerBatch}
-     * 在执行前会校验请求 header {@code X-DII-Trigger-Token}：
-     * <ul>
-     *   <li>{@link #token} 为空 → 跳过校验（仅开发环境用）</li>
-     *   <li>{@link #token} 非空 + header 不匹配 → 401 拒绝</li>
-     *   <li>{@link #token} 非空 + header 匹配 → 走原有 startAsync 流程</li>
-     * </ul>
-     */
+    /** SQL 池导入、慢 SQL 处置等已有业务共享的操作口令配置。 */
     public static class BatchTrigger {
-        /**
-         * 触发口令。
-         * <p>⚠️ 生产部署严禁留空：留空 = 任何人都能触发批量巡检（一次跑 30 分钟+ 且消耗 LLM 配额）。
-         * <p>关闭校验仅限本地开发：{@code export DII_BATCH_TRIGGER_TOKEN=}（空字符串）。
-         * <p>默认值 {@code sunline300348} 仅用于演示，部署前必须通过环境变量覆盖。
-         */
+        /** 与请求头 X-DII-Trigger-Token 比对，由部署环境覆盖。 */
         private String token = "";
 
         public String getToken() { return token; }
         public void setToken(String token) { this.token = token; }
-    }
-
-    /**
-     * 批量巡检完成后的链式行为配置（增强 v5）。
-     *
-     * <p>对应 yml：{@code dao-index-analysis.batch.auto-llm-after-batch}
-     * <p>控制批量巡检 EXPLAIN 跑完后，是否在同一异步线程内同步链式触发
-     * {@link com.axonlink.ai.daoindex.sqlinspect.llm.LlmEnrichService#enrich} 做 LLM 回填：
-     * <ul>
-     *   <li>{@code true}（默认）：一步到位，batch-analyze 跑完直接补 LLM，无需再手动触发</li>
-     *   <li>{@code false}：回退老两步行为，需手动 {@code POST /llm-enrich} 或等 02:00 定时</li>
-     * </ul>
-     */
-    public static class Batch {
-        /** 批量巡检 EXPLAIN 跑完后，是否自动链式触发 LLM 回填（默认 true=一步到位；
-         *  false=回退老两步行为，需手动 POST /llm-enrich 或等 02:00 定时）。 */
-        private boolean autoLlmAfterBatch = true;
-        /** V16+：item 巡检完后是否继续跑池行巡检（PoolBatchInspector）。默认 true。 */
-        private boolean poolInspectionEnabled = true;
-        /** 单次池巡检上限——防爆，运维可调。 */
-        private int poolInspectionMaxItems = 2000;
-
-        public boolean isAutoLlmAfterBatch() { return autoLlmAfterBatch; }
-        public void setAutoLlmAfterBatch(boolean v) { this.autoLlmAfterBatch = v; }
-        public boolean isPoolInspectionEnabled() { return poolInspectionEnabled; }
-        public void setPoolInspectionEnabled(boolean v) { this.poolInspectionEnabled = v; }
-        public int getPoolInspectionMaxItems() { return poolInspectionMaxItems; }
-        public void setPoolInspectionMaxItems(int n) { this.poolInspectionMaxItems = n; }
     }
 
     /**
@@ -362,8 +283,6 @@ public class DaoIndexAnalysisProperties {
         private int projectParallel = 1;
         /** 单工程内 SQL 并发度。 */
         private int sqlParallelPerProject = 8;
-        /** LLM 并发上限。 */
-        private int llmParallel = 4;
         /** 单条 SQL 端到端超时时间（秒）。 */
         private int singleSqlTimeoutSeconds = 30;
         /** LLM 失败重试次数。 */
@@ -375,8 +294,6 @@ public class DaoIndexAnalysisProperties {
         public void setProjectParallel(int projectParallel) { this.projectParallel = projectParallel; }
         public int getSqlParallelPerProject() { return sqlParallelPerProject; }
         public void setSqlParallelPerProject(int sqlParallelPerProject) { this.sqlParallelPerProject = sqlParallelPerProject; }
-        public int getLlmParallel() { return llmParallel; }
-        public void setLlmParallel(int llmParallel) { this.llmParallel = llmParallel; }
         public int getSingleSqlTimeoutSeconds() { return singleSqlTimeoutSeconds; }
         public void setSingleSqlTimeoutSeconds(int singleSqlTimeoutSeconds) { this.singleSqlTimeoutSeconds = singleSqlTimeoutSeconds; }
         public int getLlmRetry() { return llmRetry; }

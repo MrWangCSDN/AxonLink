@@ -1,18 +1,15 @@
 package com.axonlink.ai.daoindex.controller;
 
-import com.axonlink.ai.daoindex.config.DaoIndexAnalysisProperties;
 import com.axonlink.ai.daoindex.health.DaoIndexHealthIndicator;
 import com.axonlink.ai.daoindex.health.DaoIndexHealthReport;
 import com.axonlink.ai.daoindex.sqlinspect.dto.IndexMeta;
 import com.axonlink.ai.daoindex.sqlinspect.dto.SqlInspectionRequest;
 import com.axonlink.ai.daoindex.sqlinspect.dto.SqlInspectionResult;
 import com.axonlink.ai.daoindex.sqlinspect.explain.ColumnSampleService;
-import com.axonlink.ai.daoindex.sqlinspect.llm.LlmEnrichService;
 import com.axonlink.ai.daoindex.sqlinspect.llm.SqlLlmAnalyzeService;
 import com.axonlink.ai.daoindex.sqlinspect.llm.SqlLlmResult;
 import com.axonlink.ai.daoindex.sqlinspect.meta.IndexMetaService;
 import com.axonlink.ai.daoindex.sqlinspect.metadata.TableMetadataService;
-import com.axonlink.ai.daoindex.sqlinspect.batch.BatchInspectionService;
 import com.axonlink.ai.daoindex.sqlinspect.dto.SqlCandidate;
 import com.axonlink.ai.daoindex.sqlinspect.persistence.DiiAnalysisItemDao;
 import com.axonlink.ai.daoindex.sqlinspect.persistence.DiiAnalysisTaskDao;
@@ -34,7 +31,6 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -71,10 +67,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * DAO 索引巡检模块 HTTP 入口。
- *
- * <p>PR-1 暴露 {@code GET /health} 和 {@code GET /debug/llm-ping}，
- * 后续 PR 在此类追加 {@code /batch-analyze}、{@code /reanalyze} 等接口。
+ * DAO SQL 分析、历史巡检查询和 SQL 池 HTTP 入口。
  */
 @RestController
 @RequestMapping("/api/ai/dao-index")
@@ -89,7 +82,6 @@ public class DaoIndexController {
     private final IndexMetaService indexMetaService;
     private final TargetDataSourceRegistry targetRegistry;
     private final DiiAnalysisItemDao itemDao;
-    private final BatchInspectionService batchInspectionService;
     private final DiiAnalysisTaskDao taskDao;
     private final DiiDashboardDao dashboardDao;
     // V14 SQL 池：SQL 分析页 + 看板需要把池数据并入展示
@@ -98,9 +90,6 @@ public class DaoIndexController {
     private final ObjectProvider<ColumnSampleService> columnSampleServiceProvider;
     private final ObjectProvider<TableMetadataService> tableMetadataServiceProvider;
     private final ObjectProvider<SqlLlmAnalyzeService> llmAnalyzeServiceProvider;
-    private final ObjectProvider<LlmEnrichService> llmEnrichServiceProvider;
-    // 注入 DAO 索引巡检模块的总配置，主要用于读取批量触发口令（batch-trigger.token）
-    private final DaoIndexAnalysisProperties props;
 
     public DaoIndexController(DaoIndexHealthIndicator healthIndicator,
                               ObjectProvider<LlmClient> llmClientProvider,
@@ -109,14 +98,11 @@ public class DaoIndexController {
                               IndexMetaService indexMetaService,
                               TargetDataSourceRegistry targetRegistry,
                               DiiAnalysisItemDao itemDao,
-                              BatchInspectionService batchInspectionService,
                               DiiAnalysisTaskDao taskDao,
                               SqlSourceScanner scanner,
                               ObjectProvider<ColumnSampleService> columnSampleServiceProvider,
                               ObjectProvider<TableMetadataService> tableMetadataServiceProvider,
                               ObjectProvider<SqlLlmAnalyzeService> llmAnalyzeServiceProvider,
-                              ObjectProvider<LlmEnrichService> llmEnrichServiceProvider,
-                              DaoIndexAnalysisProperties props,
                               DiiDashboardDao dashboardDao,
                               DiiSqlPoolDao poolDao) {
         this.healthIndicator = healthIndicator;
@@ -126,14 +112,11 @@ public class DaoIndexController {
         this.indexMetaService = indexMetaService;
         this.targetRegistry = targetRegistry;
         this.itemDao = itemDao;
-        this.batchInspectionService = batchInspectionService;
         this.taskDao = taskDao;
         this.scanner = scanner;
         this.columnSampleServiceProvider = columnSampleServiceProvider;
         this.tableMetadataServiceProvider = tableMetadataServiceProvider;
         this.llmAnalyzeServiceProvider = llmAnalyzeServiceProvider;
-        this.llmEnrichServiceProvider = llmEnrichServiceProvider;
-        this.props = props;
         this.dashboardDao = dashboardDao;
         this.poolDao = poolDao;
     }
@@ -461,7 +444,6 @@ public class DaoIndexController {
      * 单条 SQL 的 LLM 分析（手动触发）。
      *
      * <p>同步调用——会等 LLM 返回（5~30s）。适合逐条调试，不建议批量用。
-     * 批量请用 {@code POST /llm-enrich}。
      *
      * <p>成功 / 失败都会落库到 {@code dii_analysis_item.llm_*}，failed 记录在 {@code llm_error}。
      *
@@ -598,54 +580,11 @@ public class DaoIndexController {
         }
     }
 
-    /**
-     * 批量 LLM 回填。异步跑，立即返回 "拉取到的候选数量"。
-     *
-     * <p>参数：
-     * <ul>
-     *   <li>{@code env} 可选：过滤环境</li>
-     *   <li>{@code taskId} 可选：只处理某次 batch 任务的 items</li>
-     *   <li>{@code onlyFailed} 默认 false：true 时只跑之前 FAILED 的 items（手动重试）</li>
-     *   <li>{@code maxItems} 默认 1000：本次处理上限</li>
-     * </ul>
-     *
-     * <p>示例：
-     * <ul>
-     *   <li>跑所有待处理：{@code POST /llm-enrich}</li>
-     *   <li>跑某任务：{@code POST /llm-enrich?taskId=42}</li>
-     *   <li>重试失败：{@code POST /llm-enrich?onlyFailed=true}</li>
-     * </ul>
-     */
-    @PostMapping("/llm-enrich")
-    public R<Map<String, Object>> llmEnrich(@RequestParam(required = false) String env,
-                                            @RequestParam(required = false) Long taskId,
-                                            @RequestParam(defaultValue = "false") boolean onlyFailed,
-                                            @RequestParam(defaultValue = "1000") int maxItems) {
-        log.info("[dii-llm-api] POST /llm-enrich env={} taskId={} onlyFailed={} maxItems={}",
-                env, taskId, onlyFailed, maxItems);
-        LlmEnrichService svc = llmEnrichServiceProvider.getIfAvailable();
-        if (svc == null) {
-            log.warn("[dii-llm-api] LlmEnrichService 未装配");
-            return R.fail("LlmEnrichService 未装配");
-        }
-
-        long candidates = itemDao.findPendingLlmIds(env, taskId, onlyFailed, maxItems).size();
-        log.info("[dii-llm-api] llm-enrich 候选 {} 条", candidates);
-        if (candidates == 0) {
-            return R.ok(Map.of("candidates", 0, "status", "NO_PENDING"));
-        }
-        svc.enrichAsync(env, taskId, onlyFailed, maxItems);
-        log.info("[dii-llm-api] llm-enrich 已提交异步执行");
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("candidates", candidates);
-        out.put("env", env);
-        out.put("taskId", taskId);
-        out.put("onlyFailed", onlyFailed);
-        out.put("maxItems", maxItems);
-        out.put("status", "RUNNING_ASYNC");
-        out.put("tip", "跑完后用 GET /debug/analysis-items?env=xxx&taskId=xxx 查看结果");
-        return R.ok(out);
+    /** 旧版巡检及批量模型回填调用方统一收到退役状态。 */
+    @PostMapping({"/batch-analyze", "/llm-enrich"})
+    public ResponseEntity<R<Void>> retiredBatchInspection() {
+        return ResponseEntity.status(HttpStatus.GONE)
+                .body(R.fail(410, "日常 SQL 巡检及批量 AI 回填已下线。请到慢 SQL 维度分析查看采集记录。", null));
     }
 
     /**
@@ -827,67 +766,6 @@ public class DaoIndexController {
         }
     }
 
-    /**
-     * 手动触发一次批量巡检（写入 dii_analysis_task + 异步执行）。
-     *
-     * <p>受口令保护：请求头 {@code X-DII-Trigger-Token} 必须匹配
-     * {@code dao-index-analysis.batch-trigger.token} 配置；
-     * 配置为空（含全空白）时跳过校验（仅开发环境）。
-     *
-     * <p>错误返回真正的 HTTP 401，方便浏览器 / 网关 / 监控统一识别。
-     *
-     * <p>示例：
-     * <pre>{@code
-     * curl -X POST 'http://host/api/ai/dao-index/batch-analyze?env=uat' \
-     *      -H 'X-DII-Trigger-Token: sunline300348'
-     * }</pre>
-     *
-     * <p>单条 SQL 的分析失败不会中断批量；失败信息落到 {@code dii_analysis_item.status='FAILED'}。
-     */
-    @PostMapping("/batch-analyze")
-    public ResponseEntity<R<Map<String, Object>>> triggerBatch(
-            @RequestParam(required = false) String env,
-            @RequestParam(required = false, defaultValue = "manual") String owner,
-            @RequestHeader(value = "X-DII-Trigger-Token", required = false) String token,
-            jakarta.servlet.http.HttpServletRequest request) {
-        // ① 口令校验：配置为空（含全空白）= 跳过；非空 + 不匹配 → 真 HTTP 401
-        String expected = props.getBatchTrigger().getToken();
-        if (expected != null && !expected.trim().isEmpty()) {
-            if (token == null || !expected.equals(token)) {
-                // 审计日志：防爆破 / 排查配置漂移
-                log.warn("[dii-batch] 触发口令校验失败 remoteAddr={} env={} owner={} hasToken={}",
-                        request.getRemoteAddr(), env, owner, token != null);
-                R<Map<String, Object>> body = R.fail("口令错误");
-                body.setCode(401);
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(body);
-            }
-        }
-        // ② 走原有 startAsync 流程
-        try {
-            String effEnv = (env == null || env.isBlank())
-                    ? targetRegistry.getDefaultEnv() : env;
-            long taskId = batchInspectionService.startAsync(effEnv, "MANUAL", owner);
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("taskId", taskId);
-            payload.put("env", effEnv);
-            payload.put("status", "RUNNING");
-            payload.put("pollUrl", "/api/ai/dao-index/batch-tasks/" + taskId);
-            return ResponseEntity.ok(R.ok(payload));
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(R.fail(e.getMessage()));
-        } catch (IllegalStateException e) {
-            // 「一天一次·覆盖式」：当天该 env 已有 RUNNING 巡检在跑 → 预期内的业务拒绝，
-            // 不是系统故障：用 WARN（不打 ERROR 堆栈，避免噪声），返回非 200（HTTP 409 +
-            // body.code=500 + 中文 message），前端按 code!==200 显示「触发失败：…」。
-            log.warn("[dii-batch] 触发被拒绝 env={} owner={}：{}", env, owner, e.getMessage());
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(R.<Map<String, Object>>fail(e.getMessage()));
-        } catch (Exception e) {
-            log.error("[dii-batch] 触发批量失败", e);
-            return ResponseEntity.internalServerError()
-                    .body(R.<Map<String, Object>>fail("触发批量失败：" + buildErrorChain(e)));
-        }
-    }
 
     /**
      * 查任务进度。
@@ -1002,6 +880,7 @@ public class DaoIndexController {
     public R<Map<String, Object>> listAnalysisItemIssues(
             @RequestParam(required = false) String env,
             @RequestParam(required = false) Long taskId,
+            @RequestParam(defaultValue = "false") boolean poolOnly,
             @RequestParam(required = false, defaultValue = "plain") String whitelistScope,
             @RequestParam(required = false) String wlStatus,
             @RequestParam(required = false) String approverUser,
@@ -1013,7 +892,8 @@ public class DaoIndexController {
             //   - pool（来源 'nsql'）：按 env 过滤（池不挂任务），首页拉取时一并返回
             // 分页策略：item 行优先，pool 行追加在后；total = 两者之和。
             // 前端 SQL 分析页本就分批拉到全量再合并展示，分页"按 id DESC + 各自源排序"够用。
-            long itemTotal = itemDao.countIssuesOnly(env, taskId, whitelistScope, wlStatus, approverUser);
+            // 环境中没有历史任务时，页面可以直接查看独立导入的 SQL 池。
+            long itemTotal = poolOnly ? 0L : itemDao.countIssuesOnly(env, taskId, whitelistScope, wlStatus, approverUser);
             long poolTotal = poolDao.countAsIssues(env, whitelistScope, wlStatus, approverUser);
             long total = itemTotal + poolTotal;
 

@@ -7,6 +7,7 @@
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 JAR="$BASE_DIR/target/axon-link-server-1.0.0.jar"
 CONFIG="$BASE_DIR/src/main/resources/application-local.yml"
+SLOW_SQL_AGENT_CONFIG="$BASE_DIR/config/slow-sql-agent.local.properties"
 LOG="$BASE_DIR/axon-link.log"
 PID_FILE="$BASE_DIR/axon-link.pid"
 
@@ -50,7 +51,7 @@ fi
 
 # ── 组装启动参数 ──────────────────────────────────
 JVM_OPTS="-Xms256m -Xmx1024m"
-APP_ARGS=""
+APP_ARGS=()
 
 # ── HTTP 代理（容器部署场景）──────────────────────
 # 自动读环境变量：HTTP_PROXY / HTTPS_PROXY / NO_PROXY（大小写都认）
@@ -107,17 +108,17 @@ if [ -n "$JAVA_OPTS" ]; then
     JVM_OPTS="$JVM_OPTS $JAVA_OPTS"
 fi
 
-# 如果 application-local.yml 存在，通过 --spring.config.import 加载
-if [ -f "$CONFIG" ]; then
-    APP_ARGS="$APP_ARGS --spring.config.import=optional:file:${CONFIG}"
+# 使用脚本所在目录定位外部配置，也支持从其他工作目录启动。
+if [ -f "$CONFIG" ] || [ -f "$SLOW_SQL_AGENT_CONFIG" ]; then
+    APP_ARGS+=("--spring.config.import=optional:classpath:application-local.yml,optional:file:${CONFIG},optional:file:${SLOW_SQL_AGENT_CONFIG}")
 fi
 
 # 支持外部覆盖参数：./start.sh --server.port=8124
-APP_ARGS="$APP_ARGS $*"
+APP_ARGS+=("$@")
 
 # ── 启动 ──────────────────────────────────────────
 echo "[AxonLink] 启动中，日志 → $LOG"
-nohup "$JAVA" $JVM_OPTS -jar "$JAR" $APP_ARGS >> "$LOG" 2>&1 &
+nohup "$JAVA" $JVM_OPTS -jar "$JAR" "${APP_ARGS[@]}" >> "$LOG" 2>&1 &
 APP_PID=$!
 echo $APP_PID > "$PID_FILE"
 echo "[AxonLink] 进程 PID=$APP_PID，等待就绪..."

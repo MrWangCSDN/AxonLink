@@ -29,8 +29,7 @@ import java.util.Map;
  *
  * <p>设计要点：
  * <ul>
- *   <li>导入与白名单写接口都走口令保护（{@code X-DII-Trigger-Token}），与
- *       {@link DaoIndexController#triggerBatch} 共享 {@code dao-index-analysis.batch-trigger.token}</li>
+ *   <li>导入与白名单写接口使用 {@code dao-index-analysis.batch-trigger.token} 校验请求头 {@code X-DII-Trigger-Token}。</li>
  *   <li>只读接口（列表 / 工程下拉）不要求口令——前端浏览不应被门槛拦截</li>
  * </ul>
  */
@@ -86,7 +85,7 @@ public class SqlPoolController {
             @RequestHeader(value = "X-DII-Trigger-Token", required = false) String token,
             HttpServletRequest request) {
 
-        // 口令校验：与 triggerBatch 同口径，配置为空跳过；非空+不匹配→401
+        // 已配置操作口令时，请求头必须匹配。
         ResponseEntity<R<Map<String, Object>>> denied = checkToken(token, request, "sql-pool/import");
         if (denied != null) return denied;
 
@@ -200,7 +199,7 @@ public class SqlPoolController {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 口令校验（与 DaoIndexController#triggerBatch 同口径，共享配置）
+    // 共享操作口令校验
     // ─────────────────────────────────────────────────────────────────────────
 
     /**

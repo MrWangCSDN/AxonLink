@@ -2,6 +2,8 @@
 /target/
 src/main/resources/static/
 src/main/resources/application-local.yml
+/config/slow-sql-agent.local.properties
+/.agents/skills/slow-sql-round-report/agent.local.json
 .node/
 tmp/
 *.log

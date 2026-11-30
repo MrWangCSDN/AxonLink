@@ -114,7 +114,7 @@ public class SlowSqlImportService {
         }
 
         // ③ 全文件校验完成后，在同一事务内覆盖该轮次。
-        int deleted = dao.replaceRound(r, new ArrayList<>(agg.values()), LocalDateTime.now());
+        int deleted = dao.replaceRound(r, new ArrayList<>(agg.values()), LocalDateTime.now(), env);
 
         // ④ 批量继承白名单（1 次 SELECT + 命中数次 UPDATE），失败不阻断。
         //    v2：白名单粒度=(微服务+抽象SQL)——聚合 Map 的键(svc+"\n"+hash)正好就是继承键

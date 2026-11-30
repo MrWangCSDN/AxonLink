@@ -80,7 +80,7 @@ public class SlowSqlController {
     }
 
     // ── 聚合列表（只读）──
-    @GetMapping
+    @GetMapping(params = {"!serviceName", "!abstractHash", "!expectedSourceVersion"})
     public R<Map<String, Object>> list(
             @RequestParam(defaultValue = "50") int limit,
             @RequestParam(defaultValue = "0") int offset,
@@ -110,13 +110,29 @@ public class SlowSqlController {
         List<Map<String, Object>> items = dao.listAggregated(domain, bizType, keyword, whitelistStatus, optimizeStatus, initiator, curApprover, curApproverUsers, round, approverUser, limit, offset);
         long total = dao.countAggregated(domain, bizType, keyword, whitelistStatus, optimizeStatus, initiator, curApprover, curApproverUsers, round, approverUser);
         // 发起人/当前审批人：空姓名读取时兜底解析（yml 审批人 display / sys_user），仅用于显示
-        whitelistService.fillDisplayNames(items, "initiator", "initiator_name");
-        items.forEach(it -> it.put("current_approver_name",
-                whitelistService.resolveDisplayName((String) it.get("current_approver"))));
+        fillNames(items);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("total", total);
         payload.put("items", items);
         return R.ok(payload);
+    }
+
+    /** 明确携带业务键的周报下钻。空微服务名合法，同轮次同哈希的其他服务不会出现在结果中。 */
+    @GetMapping(params = {"round", "serviceName", "abstractHash"})
+    public R<DiiSlowSqlDao.ObservationPage> observation(@RequestParam String round, @RequestParam String serviceName,
+            @RequestParam String abstractHash, @RequestParam(required = false) Long expectedSourceVersion) {
+        if (round.isBlank() || !abstractHash.matches("[0-9a-fA-F]{64}")) {
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.BAD_REQUEST, "请输入有效轮次和 SQL 指纹");
+        }
+        var observation = dao.findObservation(round.trim(), serviceName.trim(), abstractHash, expectedSourceVersion);
+        fillNames(observation.items());
+        return R.ok(observation);
+    }
+
+    private void fillNames(List<Map<String, Object>> items) {
+        whitelistService.fillDisplayNames(items, "initiator", "initiator_name");
+        items.forEach(it -> it.put("current_approver_name",
+                whitelistService.resolveDisplayName((String) it.get("current_approver"))));
     }
 
     /** 去重 domain（中文领域）下拉。 */

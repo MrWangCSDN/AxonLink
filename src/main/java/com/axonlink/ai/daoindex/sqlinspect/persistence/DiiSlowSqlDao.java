@@ -5,8 +5,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -28,10 +31,11 @@ public class DiiSlowSqlDao {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
+    private final TransactionTemplate readSnapshot;
     private static final int IMPORT_CHUNK_SIZE = 2000;
 
     /**
-     * 低频隐藏阈值（2026-07-16）：exec_count &le; 该值 的行列表/导出一律不展示
+     * 低频隐藏阈值：普通列表和导出过滤 exec_count &le; 该值的行。周报按完整业务键定位时保留原行。
      * （数据仍照常落库）；0 = 关闭过滤。
      * <b>不区分状态</b>——白名单在途/已通过、已优化、未生效同样过滤（用户明确决策：
      * 低频即噪音，一律不看；审批处理走白名单审批页，不受本过滤影响）。
@@ -41,7 +45,11 @@ public class DiiSlowSqlDao {
 
     public DiiSlowSqlDao(JdbcTemplate diiResultJdbcTemplate) {
         this.jdbc = diiResultJdbcTemplate;
-        this.transactions = new TransactionTemplate(new DataSourceTransactionManager(diiResultJdbcTemplate.getDataSource()));
+        var manager = new DataSourceTransactionManager(diiResultJdbcTemplate.getDataSource());
+        this.transactions = new TransactionTemplate(manager);
+        this.readSnapshot = new TransactionTemplate(manager);
+        this.readSnapshot.setReadOnly(true);
+        this.readSnapshot.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
     /** 单测/运维调整阈值入口（生产走 yml 配置 dii.slow-sql.hide-exec-count-lte）。 */
@@ -87,7 +95,19 @@ public class DiiSlowSqlDao {
 
     /** 整轮覆盖在同一事务中完成，分块插入失败时恢复旧轮数据。 */
     public int replaceRound(String round, List<ParsedSlowSqlRow> rows, LocalDateTime importedAt) {
+        return replaceRound(round, rows, importedAt, null);
+    }
+
+    public int replaceRound(String round, List<ParsedSlowSqlRow> rows, LocalDateTime importedAt, String environment) {
+        String env = normalizeEnvironment(environment);
         Integer deleted = transactions.execute(status -> {
+            Map<String, Object> binding = lockRound(round);
+            String knownEnv = (String) binding.get("environment");
+            if (knownEnv != null && !knownEnv.equals(env)) {
+                throw new IllegalArgumentException("该轮次已归属环境 " + knownEnv + "，请核对导入环境及轮次");
+            }
+            jdbc.update("UPDATE dii_slow_sql_ai_round SET environment = ?, imported_at = ?, "
+                    + "source_version = source_version + 1 WHERE round_name = ?", env, Timestamp.valueOf(importedAt), round);
             int count = deleteByRound(round);
             for (int start = 0; start < rows.size(); start += IMPORT_CHUNK_SIZE) {
                 batchInsert(rows.subList(start, Math.min(start + IMPORT_CHUNK_SIZE, rows.size())), round, importedAt);
@@ -95,6 +115,21 @@ public class DiiSlowSqlDao {
             return count;
         });
         return java.util.Objects.requireNonNull(deleted, "慢SQL轮次覆盖事务未完成");
+    }
+
+    /** 整轮导入与 AI 输入冻结共用该行锁。调用方必须持有结果库事务。 */
+    public Map<String, Object> lockRound(String round) {
+        jdbc.update("INSERT INTO dii_slow_sql_ai_round (round_name) VALUES (?) "
+                + "ON DUPLICATE KEY UPDATE round_name = dii_slow_sql_ai_round.round_name", round);
+        return jdbc.queryForMap("SELECT environment, week_start, source_version "
+                + "FROM dii_slow_sql_ai_round WHERE round_name = ? FOR UPDATE", round);
+    }
+
+    public static String normalizeEnvironment(String environment) {
+        if (environment == null || environment.isBlank()) return null;
+        String env = environment.trim().toLowerCase(java.util.Locale.ROOT);
+        if (env.length() > 64) throw new IllegalArgumentException("环境标识不能超过 64 字符");
+        return env;
     }
 
     /**
@@ -195,14 +230,7 @@ public class DiiSlowSqlDao {
         }
     }
 
-    /** 列表：聚合行直查（导入时已按 轮次+微服务+哈希 聚合），按最大耗时倒序分页。 */
-    public List<Map<String, Object>> listAggregated(String domain, String bizType, String keyword,
-                                                     String whitelistStatus, String optimizeStatus,
-                                                     String initiator,
-                                                     String curApprover, List<String> curApproverUsers,
-                                                     String round, String approverUser,
-                                                     int limit, int offset) {
-        StringBuilder sb = new StringBuilder(
+    private static final String LIST_SELECT =
                 "SELECT s.id, s.service_name, s.domain, s.biz_type, s.abstract_sql, s.abstract_hash, " +
                 "       s.max_time_cost_ms, s.max_time_cost_raw, s.exec_params, s.source_location, " +
                 "       s.exec_count, s.round, s.repeat_rounds, " +
@@ -221,7 +249,34 @@ public class DiiSlowSqlDao {
                 "  LEFT JOIN dii_slow_sql_optimization o " +
                 "    ON o.service_name = s.service_name AND o.abstract_hash = s.abstract_hash " +
                 "  LEFT JOIN dii_whitelist_application w ON w.id = s.whitelist_app_id " +
-                " WHERE 1=1 ");
+                " WHERE 1=1 ";
+
+    public record ObservationPage(List<Map<String, Object>> items, int total, long sourceVersion) {}
+
+    /** 核对来源版号和读明细共用同一快照，按完整业务键允许显式定位低频行。 */
+    public ObservationPage findObservation(String round, String serviceName, String hash, Long expectedVersion) {
+        return readSnapshot.execute(tx -> {
+            long version = jdbc.queryForObject("SELECT COALESCE(MAX(source_version),0) "
+                    + "FROM dii_slow_sql_ai_round WHERE round_name=?", Long.class, round);
+            if (expectedVersion != null && expectedVersion != version) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "该轮次已重导，请查看报告的历史快照");
+            }
+            List<Map<String, Object>> items = jdbc.queryForList(LIST_SELECT
+                    + " AND s.round=? AND s.service_name=? AND s.abstract_hash=?", round, serviceName, hash);
+            items.forEach(item -> item.put("low_frequency", hideExecCountLte > 0
+                    && ((Number) item.get("exec_count")).longValue() <= hideExecCountLte));
+            return new ObservationPage(items, items.size(), version);
+        });
+    }
+
+    /** 列表：聚合行直查（导入时已按 轮次+微服务+哈希 聚合），按最大耗时倒序分页。 */
+    public List<Map<String, Object>> listAggregated(String domain, String bizType, String keyword,
+                                                     String whitelistStatus, String optimizeStatus,
+                                                     String initiator,
+                                                     String curApprover, List<String> curApproverUsers,
+                                                     String round, String approverUser,
+                                                     int limit, int offset) {
+        StringBuilder sb = new StringBuilder(LIST_SELECT);
         List<Object> args = new ArrayList<>();
         appendFilters(sb, args, domain, bizType, keyword, whitelistStatus, optimizeStatus, initiator, curApprover, curApproverUsers, round, approverUser);
         sb.append(" ORDER BY s.max_time_cost_ms DESC, s.id ASC LIMIT ? OFFSET ?");

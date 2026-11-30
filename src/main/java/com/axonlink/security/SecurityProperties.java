@@ -23,6 +23,9 @@ public class SecurityProperties {
     /** 灰度开关，默认 false。false 时 Security 整套不装配，所有 /api/** 仍开放（向后兼容）。 */
     private boolean enabled = false;
 
+    /** 开启登录保护时，允许匿名 GET 搜索链路节点和查询交易概览。由随仓配置显式开启。 */
+    private boolean permitAnonymousChainQueries;
+
     /** LDAP 用户搜索 base（相对 spring.ldap.base），例如 {@code OU=Users}。 */
     private String userSearchBase = "OU=Users";
 
@@ -52,6 +55,11 @@ public class SecurityProperties {
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
+
+    public boolean isPermitAnonymousChainQueries() { return permitAnonymousChainQueries; }
+    public void setPermitAnonymousChainQueries(boolean permitAnonymousChainQueries) {
+        this.permitAnonymousChainQueries = permitAnonymousChainQueries;
+    }
 
     public String getUserSearchBase() { return userSearchBase; }
     public void setUserSearchBase(String userSearchBase) { this.userSearchBase = userSearchBase; }

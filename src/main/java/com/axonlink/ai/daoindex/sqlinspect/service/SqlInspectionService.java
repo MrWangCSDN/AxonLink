@@ -113,8 +113,6 @@ public class SqlInspectionService {
     /**
      * 内部入口：{@code persist=false} 时只跑分析，不查幂等缓存、不写库；调用方自行决定如何持久化。
      * 用于 {@link #reinspect(long, String)} 这种"用同一 itemId UPDATE"的重跑场景。
-     * <p>V16+ 起转为 public——{@link com.axonlink.ai.daoindex.sqlinspect.batch.PoolBatchInspector}
-     * 也用此入口拿 EXPLAIN 结果但不写 item 表（pool 路径自行写回池表）。
      */
     public SqlInspectionResult inspect(SqlInspectionRequest request, boolean persist) {
         if (request == null || request.getSql() == null || request.getSql().isBlank()) {

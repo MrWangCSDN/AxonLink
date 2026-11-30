@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.AuthenticationProvider;
 import org.springframework.security.ldap.authentication.ad.ActiveDirectoryLdapAuthenticationProvider;
@@ -17,6 +18,9 @@ import org.springframework.security.config.annotation.web.configuration.EnableWe
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.intercept.AuthorizationFilter;
+import org.springframework.security.web.servlet.util.matcher.MvcRequestMatcher;
+import org.springframework.security.web.util.matcher.AndRequestMatcher;
+import org.springframework.web.servlet.handler.HandlerMappingIntrospector;
 
 import java.io.IOException;
 import java.util.LinkedHashMap;
@@ -34,7 +38,7 @@ import java.util.Map;
  *       SPA 首屏及登录页 {@code /} / {@code /login} / {@code /index.html} /
  *       {@code /assets/**} / {@code /monaco/**} /
  *       {@code /favicon*} / {@code /spd-bank-logo.png}</li>
- *   <li>其它所有路径：需登录（B 档不分角色）</li>
+ *   <li>按开关允许匿名 GET 搜索链路节点和读取交易概览，其余业务请求需登录。</li>
  *   <li>CSRF 禁用（内部应用 + 同源 + SameSite=Lax + JSON POST 已闭合主流攻击面）</li>
  *   <li>401 → JSON {@code {code:401, message:"未登录"}}</li>
  *   <li>注册 {@link DiiTokenBypassFilter} 在 {@link AuthorizationFilter} 之前，
@@ -142,7 +146,8 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
                                                    AuthenticationProvider ldapProvider,
-                                                   DiiTokenBypassFilter diiFilter) throws Exception {
+                                                   DiiTokenBypassFilter diiFilter,
+                                                   HandlerMappingIntrospector introspector) throws Exception {
         http
                 // ① CSRF 禁用：内部应用 + 同源 + SameSite=Lax + JSON POST，无传统 CSRF 风险
                 .csrf(csrf -> csrf.disable())
@@ -152,9 +157,20 @@ public class SecurityConfig {
                 // 避免匿名口令请求创建 JSESSIONID，覆盖浏览器中已有的真人登录 Cookie。
                 .addFilterBefore(diiFilter, AuthorizationFilter.class)
                 // ④ 授权策略：放行清单 + 其它需登录
-                .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(PUBLIC_PATHS).permitAll()
-                        .anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> {
+                    auth.requestMatchers(PUBLIC_PATHS).permitAll();
+                    if (sp.isPermitAnonymousChainQueries()) {
+                        var mvc = new MvcRequestMatcher.Builder(introspector);
+                        auth.requestMatchers(mvc.pattern(HttpMethod.GET, "/api/flowtran/nodes/search")).permitAll();
+                        var transactionChain = mvc.pattern(HttpMethod.GET, "/api/flowtran/transactions/{txId}/chain");
+                        // 同一路径也承载工作台完整链路，只有明确请求单个 overview 视图才允许匿名读取。
+                        auth.requestMatchers(new AndRequestMatcher(transactionChain, request -> {
+                            String[] views = request.getParameterValues("view");
+                            return views != null && views.length == 1 && "overview".equals(views[0]);
+                        })).permitAll();
+                    }
+                    auth.anyRequest().authenticated();
+                })
                 // ⑤ session：默认 IF_REQUIRED，登录时创建 session；未登录访问受保护接口不创建空 session
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED))
                 // ⑥ 未认证处理：返回 JSON {code:401, message:"未登录"}，Content-Type=application/json;charset=UTF-8

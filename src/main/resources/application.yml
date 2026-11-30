@@ -6,7 +6,10 @@ server:
 # 可选：本地覆盖配置，见 application-local.yml.example
 spring:
   config:
-    import: optional:classpath:application-local.yml
+    import:
+      - optional:classpath:application-local.yml
+      # 从工程根目录启动时读取已签发的 Agent 口令。该文件在 JAR 之外，可按部署环境独立分发。
+      - optional:file:./config/slow-sql-agent.local.properties
 
   application:
     name: axon-link-server
@@ -60,6 +63,8 @@ spring:
 axon-link:
   security:
     enabled: ${AXON_SECURITY_ENABLED:false}
+    # 启用登录保护时，允许匿名 GET 搜索链路节点和查询 view=overview 的交易概览；设为 false 要求登录。
+    permit-anonymous-chain-queries: ${AXON_PERMIT_ANONYMOUS_CHAIN_QUERIES:true}
     user-search-base: ${LDAP_USER_BASE:OU=Users}
     # AD 使用 sAMAccountName；OpenLDAP 使用 uid。{0} 会被替换为登录用户名。
     user-search-filter: ${LDAP_USER_FILTER:(sAMAccountName={0})}
@@ -314,12 +319,16 @@ dao-index-analysis:
     # 过载场景下立刻重试只会加剧雪崩；默认 15s × attempt 让上游 MiniMax / 网关先喘口气。
     overload-backoff-ms: ${DII_LLM_OVERLOAD_BACKOFF_MS:15000}
 
-  # 手动触发巡检任务的口令保护
+  # 既有平台操作接口的口令保护
   # 默认 token = sunline300348（开发/演示口令，部署到生产前请通过环境变量覆盖）。
   # 关闭口令校验：export DII_BATCH_TRIGGER_TOKEN= （留空字符串）
   # 前端调用时通过请求头 X-DII-Trigger-Token 透传，后端单点校验。
   batch-trigger:
     token: ${DII_BATCH_TRIGGER_TOKEN:sunline300348}
+
+  slow-sql-agent:
+    # 优先读取环境变量，其次读取外部配置的已签发口令。两者均未配置时关闭机器读写。
+    token: ${DII_SLOW_SQL_AGENT_TOKEN:${slow-sql-agent.issued-token:}}
 
   # V16：SQL 白名单审批工作流（申请 → L1 → L2 二审）
   # 简化策略：审批人名单走 yml 配置，不挂 LDAP 角色；前端拉名单填下拉，后端信任前端传 username
@@ -388,11 +397,6 @@ dao-index-analysis:
   concurrency:
     project-parallel: ${DII_PROJECT_PARALLEL:1}
     sql-parallel-per-project: ${DII_SQL_PARALLEL:8}
-    # LLM 并发上限：批量回填 LlmEnrichService 用此值初始化 diiLlmExecutor 线程池
-    # （core=max=本值），同时也是 SQL 巡检规则引擎里 LLM 并发的上限。
-    # 调大可显著提升批量回填吞吐，但也会同步放大对上游 MiniMax/GLM 的压力。
-    # 经验：4 适合常规批量；上游稳定时可调到 6~8。
-    llm-parallel: ${DII_LLM_PARALLEL:4}
     single-sql-timeout-seconds: ${DII_SQL_TIMEOUT_SECONDS:30}
     llm-retry: ${DII_LLM_RETRY:1}
     explain-retry: ${DII_EXPLAIN_RETRY:1}
@@ -404,27 +408,10 @@ dao-index-analysis:
   # 用于保护"多任务/并发压测"下的重复计算。设为 0 可关闭。
   concurrent-reuse-minutes: ${DII_CONCURRENT_REUSE_MINUTES:5}
 
-  # 批量巡检 EXPLAIN 跑完是否自动链式触发 LLM 回填（增强 v5）。
-  # true=一步到位（推荐）；false=回退老两步，需手动/定时跑 llm-enrich。
-  batch:
-    auto-llm-after-batch: ${DII_AUTO_LLM_AFTER_BATCH:true}
-
   # Seq Scan 判需整改的最小 EXPLAIN 估算成本阈值（增强 v6）。
   # 低于此值=便宜小表全扫（优化器最优选择、非问题），判无需整改不送 LLM；可不重新打包直接调。
   rating:
     seq-scan-cost-min: ${DII_SEQ_SCAN_COST_MIN:50.0}
-
-  # 定时任务
-  schedule:
-    # 定时任务总开关：false 时彻底屏蔽规则批量 + LLM 回填两条 cron。
-    # 默认开启，需要临时停掉时把它改为 false 并重启服务即可。
-    enabled: ${DII_SCHEDULE_ENABLED:true}
-    # 每日规则引擎 + EXPLAIN 批量巡检 cron（秒 分 时 日 月 周），默认每天 01:00:00
-    daily-cron: ${DII_DAILY_CRON:0 0 1 * * ?}
-    # 每日 LLM 回填 cron，默认每天 02:00:00（在规则巡检之后跑，此时 llm_pending=1 已就位）
-    daily-llm-cron: ${DII_DAILY_LLM_CRON:0 0 2 * * ?}
-    # 每日 LLM 回填单次最多处理多少条 item（兜底防爆）
-    daily-llm-max-items: ${DII_DAILY_LLM_MAX_ITEMS:2000}
 
   # Excel 报告导出
   export:
