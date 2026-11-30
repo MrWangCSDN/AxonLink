@@ -95,6 +95,45 @@ class ReplayDatabaseComparisonDaoTest {
     }
 
     @Test
+    void sourceConfigurationsExcludeHistoricalCaseDistinctPhysicalSources() {
+        long lowerId = insert("acct_master", "普通小写表", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false, field("acct_no", "账号", 1, 1));
+        long mixedCaseId = insert("historical_account", "历史大小写表", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false, field("acct_no", "账号", 1, 1));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET source_table_name='Acct_Master' WHERE id=?", mixedCaseId);
+
+        var configurations = dao.findActiveBySchemaAndSourceWithFields("base", "acct_master");
+
+        assertEquals(List.of(lowerId), configurations.stream().map(ReplayDbCompareRegistration::id).toList());
+    }
+
+    @Test
+    void sourceConfigurationReadUsesItsOwnReadOnlyRepeatableReadTransaction() {
+        insert("acct_master", "账户", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false, field("acct_no", "旧字段", 1, 1));
+        var isolatedDao = new ReplayDatabaseComparisonDao(jdbc) {
+            @Override
+            public Map<Long, List<ReplayDbCompareField>> findFieldsByRegistrationIds(java.util.Collection<Long> ids) {
+                assertTrue(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive());
+                assertTrue(org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly());
+                assertEquals(java.sql.Connection.TRANSACTION_REPEATABLE_READ,
+                        org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel());
+                return super.findFieldsByRegistrationIds(ids);
+            }
+        };
+        var outerWrite = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(jdbc.getDataSource()));
+        outerWrite.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+        outerWrite.executeWithoutResult(status -> {
+            var snapshot = isolatedDao.findActiveBySchemaAndSourceWithFields("base", "acct_master").get(0);
+            assertEquals(List.of("acct_no"), snapshot.fields().stream().map(ReplayDbCompareField::columnName).toList());
+            assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.isCurrentTransactionReadOnly());
+            assertEquals(java.sql.Connection.TRANSACTION_READ_COMMITTED,
+                    org.springframework.transaction.support.TransactionSynchronizationManager.getCurrentTransactionIsolationLevel());
+        });
+    }
+
+    @Test
     void sourceConfigurationsIncludeEveryActiveExactSourceWithOrderedFields() {
         long originalId = insert("acct_master", "账户", "存款组", "001", "张三", "101", "赵经理",
                 LocalDate.of(2026, 9, 10), false,

@@ -31,6 +31,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Date;
@@ -62,6 +63,7 @@ public class ReplayDatabaseComparisonDao {
     private static final String PERSON_JOIN = " LEFT JOIN dii_replay_database_table_person p ON p.table_name=LOWER(COALESCE(r.source_table_name,r.table_name)) ";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate configurationReadTemplate;
     private final ReplayDatabaseComparisonConditionCodec conditionCodec;
     private final ObjectMapper objectMapper;
 
@@ -71,6 +73,11 @@ public class ReplayDatabaseComparisonDao {
         this.objectMapper = new ObjectMapper().findAndRegisterModules();
         this.transactionTemplate = new TransactionTemplate(
                 new DataSourceTransactionManager(diiResultJdbcTemplate.getDataSource()));
+        this.configurationReadTemplate = new TransactionTemplate(
+                new DataSourceTransactionManager(diiResultJdbcTemplate.getDataSource()));
+        this.configurationReadTemplate.setReadOnly(true);
+        this.configurationReadTemplate.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        this.configurationReadTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
     public boolean updatePartitioning(long id, long version, int partitionNum,
@@ -225,19 +232,25 @@ public class ReplayDatabaseComparisonDao {
     /** All active configurations for one physical source, independent of list filters and pagination. */
     public List<ReplayDbCompareRegistration> findActiveBySchemaAndSourceWithFields(
             String schemaName, String sourceTableName) {
-        List<ReplayDbCompareRegistration> registrations = jdbc.query("""
-                SELECT * FROM dii_replay_db_compare_registration
-                 WHERE schema_name=? AND LOWER(COALESCE(NULLIF(source_table_name,''),table_name))=?
-                   AND deleted=0
-                 ORDER BY CASE WHEN table_name=? THEN 0 ELSE 1 END, id ASC
-                """, (row, rowNumber) -> mapRegistration(row, List.of()), normalizeIdentifier(schemaName),
-                normalizeIdentifier(sourceTableName), normalizeIdentifier(sourceTableName));
-        Map<Long, List<ReplayDbCompareField>> fields = findFieldsByRegistrationIds(
-                registrations.stream().map(ReplayDbCompareRegistration::id).toList());
-        return registrations.stream()
-                .map(registration -> withFields(registration,
-                        fields.getOrDefault(registration.id(), List.of())))
-                .toList();
+        String canonicalSource = normalizeIdentifier(sourceTableName);
+        return configurationReadTemplate.execute(status -> {
+            List<ReplayDbCompareRegistration> registrations = jdbc.query("""
+                    SELECT * FROM dii_replay_db_compare_registration
+                     WHERE schema_name=? AND COALESCE(NULLIF(source_table_name,''),table_name)=?
+                       AND deleted=0
+                     ORDER BY CASE WHEN table_name=? THEN 0 ELSE 1 END, id ASC
+                    """, (row, rowNumber) -> mapRegistration(row, List.of()), normalizeIdentifier(schemaName),
+                    canonicalSource, canonicalSource).stream()
+                    // Result databases may use a case-insensitive collation; physical sources must still match exactly.
+                    .filter(registration -> canonicalSource.equals(registration.sourceTableName()))
+                    .toList();
+            Map<Long, List<ReplayDbCompareField>> fields = findFieldsByRegistrationIds(
+                    registrations.stream().map(ReplayDbCompareRegistration::id).toList());
+            return registrations.stream()
+                    .map(registration -> withFields(registration,
+                            fields.getOrDefault(registration.id(), List.of())))
+                    .toList();
+        });
     }
 
     public List<ReplayDbCompareField> findFields(long registrationId) {
