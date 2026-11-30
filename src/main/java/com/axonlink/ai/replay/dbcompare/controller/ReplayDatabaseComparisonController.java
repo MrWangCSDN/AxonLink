@@ -209,6 +209,12 @@ public class ReplayDatabaseComparisonController {
         return R.ok(service.analyzeCustomSql(body.get("sql"), requireRegistrationOperator(request)));
     }
 
+    @PostMapping("/custom-sql/configurations")
+    public R<List<ReplayDbCompareRegistration>> customSqlConfigurations(@RequestBody Map<String, String> body,
+                                                                        HttpServletRequest request) {
+        return R.ok(service.customSqlConfigurations(body.get("sql"), requireRegistrationOperator(request)));
+    }
+
     @PostMapping("/custom-sql")
     public R<ReplayDbCompareRegistration> createCustomSql(@RequestBody ReplayDbCompareCustomSqlSaveRequest body,
                                                          HttpServletRequest request) {

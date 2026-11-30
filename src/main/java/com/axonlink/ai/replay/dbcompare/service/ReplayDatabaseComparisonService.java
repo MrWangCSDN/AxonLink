@@ -325,6 +325,17 @@ public class ReplayDatabaseComparisonService {
         return result;
     }
 
+    public List<ReplayDbCompareRegistration> customSqlConfigurations(String sql, ReplayIssueOperator operator) {
+        requireActor(operator);
+        ReplayDbCompareSqlAnalysis analysis;
+        try {
+            analysis = customSqlAnalyzer.analyze(sql);
+        } catch (IllegalArgumentException exception) {
+            throw invalidCustomSql(exception.getMessage());
+        }
+        return dao.findActiveBySchemaAndSourceWithFields(analysis.schemaName(), analysis.sourceTableName());
+    }
+
     public ReplayDbCompareRegistration createCustomSql(
             ReplayDbCompareCustomSqlSaveRequest request, ReplayIssueOperator operator) {
         Actor actor = requireActor(operator);

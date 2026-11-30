@@ -115,6 +115,41 @@ class ReplayDatabaseComparisonControllerTest {
     }
 
     @Test
+    void customSqlConfigurationsRequireHumanLogin() throws Exception {
+        mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/configurations")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sql\":\"select id from source_table\"}"))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void customSqlConfigurationsReturnAnArrayForTheSuppliedSql() throws Exception {
+        when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
+        String sql = "select id from source_table";
+        var now = LocalDateTime.of(2026, 11, 30, 18, 0);
+        var saved = new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration(
+                7L, "base_schema", "source_table_1", "来源表", "存款组", "200", "编辑人", "101", "负责人",
+                LocalDate.of(2026, 11, 30), false, null, null, null, 5,
+                "200", "编辑人", now, "200", "编辑人", now,
+                List.of(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField("id", "编号", 1, 1)))
+                .withConfigurationIdentity(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConfigurationIdentity(
+                        "source_table", "当前有效配置"));
+        when(service.customSqlConfigurations(eq(sql), any())).thenReturn(List.of(saved));
+
+        mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/configurations")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sql\":\"select id from source_table\",\"sourceTableName\":\"ignored\",\"schemaName\":\"ignored\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data[0].id").value(7))
+                .andExpect(jsonPath("$.data[0].version").value(5))
+                .andExpect(jsonPath("$.data[0].comparisonCode").value("source_table_1"))
+                .andExpect(jsonPath("$.data[0].sourceTableName").value("source_table"))
+                .andExpect(jsonPath("$.data[0].fields[0].columnName").value("id"));
+    }
+
+    @Test
     void customSqlEndpointsRequireHumanLoginAndPreserveTheSaveContract() throws Exception {
         String path = "/api/ai/parallel-replay/database-comparison-fields/custom-sql";
         mvc.perform(post(path + "/analyze").contentType(MediaType.APPLICATION_JSON)

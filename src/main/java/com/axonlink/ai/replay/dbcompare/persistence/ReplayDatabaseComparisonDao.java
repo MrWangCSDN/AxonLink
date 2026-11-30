@@ -222,6 +222,24 @@ public class ReplayDatabaseComparisonDao {
         return ids.isEmpty() ? null : findByIdIncludingDeleted(ids.get(0));
     }
 
+    /** All active configurations for one physical source, independent of list filters and pagination. */
+    public List<ReplayDbCompareRegistration> findActiveBySchemaAndSourceWithFields(
+            String schemaName, String sourceTableName) {
+        List<ReplayDbCompareRegistration> registrations = jdbc.query("""
+                SELECT * FROM dii_replay_db_compare_registration
+                 WHERE schema_name=? AND LOWER(COALESCE(NULLIF(source_table_name,''),table_name))=?
+                   AND deleted=0
+                 ORDER BY CASE WHEN table_name=? THEN 0 ELSE 1 END, id ASC
+                """, (row, rowNumber) -> mapRegistration(row, List.of()), normalizeIdentifier(schemaName),
+                normalizeIdentifier(sourceTableName), normalizeIdentifier(sourceTableName));
+        Map<Long, List<ReplayDbCompareField>> fields = findFieldsByRegistrationIds(
+                registrations.stream().map(ReplayDbCompareRegistration::id).toList());
+        return registrations.stream()
+                .map(registration -> withFields(registration,
+                        fields.getOrDefault(registration.id(), List.of())))
+                .toList();
+    }
+
     public List<ReplayDbCompareField> findFields(long registrationId) {
         return jdbc.query("""
                         SELECT column_name,column_comment,ordinal_position,primary_key,comparison_order

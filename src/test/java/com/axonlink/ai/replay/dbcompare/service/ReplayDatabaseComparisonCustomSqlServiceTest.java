@@ -36,6 +36,47 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
     private ReplayDatabaseComparisonVersionService versionService;
 
     @Test
+    void configurationsUseTheAnalyzedSchemaAndSourceAndRetainRepairableRecords() {
+        var original = ordinaryRegistration();
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var values = mapper.valueToTree(request("仅有效数据", SQL, null, "source_table", 1));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) values).put("createAdditionalConfiguration", true);
+        ReplayDbCompareCustomSqlSaveRequest additional = mapper.convertValue(values, ReplayDbCompareCustomSqlSaveRequest.class);
+        var second = service.createCustomSql(additional, operator());
+        var removed = service.createCustomSql(additional, operator());
+        service.delete(removed.id(), new ReplayDbCompareDeleteRequest(removed.version(), "停用"), operator());
+        long otherSchema = dao.insertRegistration(original.withComparisonCode("foreign_schema"));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET schema_name='other_schema' WHERE id=?", otherSchema);
+        long otherSource = dao.insertRegistration(original.withComparisonCode("source_table_archive"));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET source_table_name='source_table_archive' WHERE id=?", otherSource);
+        // A stale ordinary registration remains selectable so the current validated SQL can repair it.
+        jdbc.update("UPDATE dii_replay_db_compare_field SET column_name='retired_id' WHERE registration_id=?", original.id());
+
+        var configurations = service.customSqlConfigurations(SQL, operator());
+
+        assertEquals(List.of(original.id(), second.id()), configurations.stream().map(ReplayDbCompareRegistration::id).toList());
+        assertEquals(List.of("retired_id"), configurations.get(0).fields().stream().map(ReplayDbCompareField::columnName).toList());
+        assertEquals("source_table_1", configurations.get(1).comparisonCode());
+        assertEquals("仅有效数据", configurations.get(1).configurationName());
+        assertEquals(SQL, configurations.get(1).customSql().sql());
+        assertEquals(second.version(), configurations.get(1).version());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event WHERE registration_id=?", Integer.class, removed.id()));
+    }
+
+    @Test
+    void invalidConfigurationQueryUsesTheAnalysisErrorWithoutWriting() {
+        when(analyzer.analyze("invalid sql")).thenThrow(new IllegalArgumentException("缺少完整主键或唯一索引"));
+
+        var error = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.customSqlConfigurations("invalid sql", operator()));
+
+        assertEquals(org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, error.status());
+        assertEquals("CUSTOM_SQL_INVALID", error.errorCode());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_registration", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event", Integer.class));
+    }
+
+    @Test
     void analysisReturnsEveryMatchingIndexOption() {
         var original = analysis(SQL);
         var options = List.of(new com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption(

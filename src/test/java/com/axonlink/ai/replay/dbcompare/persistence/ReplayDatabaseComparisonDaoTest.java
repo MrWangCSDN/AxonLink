@@ -95,6 +95,40 @@ class ReplayDatabaseComparisonDaoTest {
     }
 
     @Test
+    void sourceConfigurationsIncludeEveryActiveExactSourceWithOrderedFields() {
+        long originalId = insert("acct_master", "账户", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false,
+                field("status", "状态", 3, 2), field("acct_no", "账号", 1, 1));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET source_table_name=NULL WHERE id=?", originalId);
+        for (int index = 1; index <= 55; index++) {
+            dao.insertRegistration(sqlRegistration("acct_master_" + index,
+                    customSql("SELECT acct_no, amount AS total_amt FROM acct_master")));
+        }
+        long removedId = dao.insertRegistration(sqlRegistration("removed_account", customSql("SELECT acct_no FROM acct_master")));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET deleted=1 WHERE id=?", removedId);
+        long otherSchemaId = dao.insertRegistration(sqlRegistration("other_schema", customSql("SELECT acct_no FROM acct_master")));
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET schema_name='other_base' WHERE id=?", otherSchemaId);
+        insert("acct_master_archive", "相似名称", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false, field("acct_no", "账号", 1, 1));
+        dao.insertRegistration(sqlRegistration("unrelated_code", customSql("SELECT acct_no FROM acct_master"))
+                .withConfigurationIdentity(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConfigurationIdentity(
+                        "acct_master_1", "另一个来源表")));
+
+        var configurations = dao.findActiveBySchemaAndSourceWithFields("BASE", "ACCT_MASTER");
+
+        assertEquals(56, configurations.size());
+        assertEquals(originalId, configurations.get(0).id());
+        assertEquals(List.of("acct_no", "status"), configurations.get(0).fields().stream()
+                .map(ReplayDbCompareField::columnName).toList());
+        assertEquals("acct_master_55", configurations.get(55).comparisonCode());
+        assertEquals("SELECT acct_no, amount AS total_amt FROM acct_master", configurations.get(55).customSql().sql());
+        assertEquals(List.of("acct_no", "total_amt"), configurations.get(55).fields().stream()
+                .map(ReplayDbCompareField::columnName).toList());
+        assertTrue(configurations.stream().allMatch(item -> item.sourceTableName().equals("acct_master")));
+        assertTrue(dao.findActiveBySchemaAndSourceWithFields("base", "missing_table").isEmpty());
+    }
+
+    @Test
     void persistsMultipleSqlItemsForOneSourceAndKeepsLegacyTableIdentity() {
         long sourceId = insert("acct_master", "账户主表", "存款组", "001", "张三", "101", "赵经理",
                 LocalDate.of(2026, 9, 10), false, field("acct_no", "账号", 1, 1));
