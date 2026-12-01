@@ -89,6 +89,30 @@ class ReplayDatabaseIssueTypeRulesTest {
         assertEquals(1, dao.history(id).size());
     }
 
+    @Test
+    void savesReasonableDifferenceForAnOpenIssueWithoutEnteringReview() {
+        long id = ((Number) dao.findByIssueId("type-rule").get("id")).longValue();
+
+        var updated = service.update(id,
+                Map.of("version", 0, "issueStatus", "打开", "issueType", "合理差异"), actor);
+
+        assertEquals("打开", updated.get("issueStatus"));
+        assertEquals("合理差异", updated.get("issueType"));
+        assertEquals("", updated.get("reviewStatus"));
+        assertEquals("", updated.get("reviewReason"));
+        assertEquals("", updated.get("defectRepairDate"));
+        assertEquals(false, updated.get("canReview"));
+        assertEquals(true, updated.get("canEdit"));
+        assertEquals("合理差异", dao.find(id).get("issueType"));
+        assertEquals("打开", dao.find(id).get("issueStatus"));
+        assertEquals("合理差异", ((Map<?, ?>) dao.history(id).get(0).get("after")).get("issueType"));
+        assertEquals(1L, dao.list(Map.of("issueStatuses", List.of("打开"),
+                "issueTypes", List.of("合理差异"))).get("total"));
+        assertThrows(IllegalArgumentException.class, () -> service.approve(id,
+                Map.of("version", updated.get("version"), "reason", "审核原因"), actor));
+        assertEquals(1, dao.history(id).size());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"不参与比对", "规则性差异", "合理差异"})
     void savesNoActionTypeWithoutChangingTheSelectedType(String type) {
@@ -126,15 +150,33 @@ class ReplayDatabaseIssueTypeRulesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"不参与比对", "规则性差异", "合理差异"})
+    @ValueSource(strings = {"不参与比对", "规则性差异"})
     void rejectsNoActionOnlyTypesForAnOpenIssueWithoutChangingItsHistory(String type) {
         var before = dao.findByIssueId("type-rule");
         long id = ((Number) before.get("id")).longValue();
 
-        assertThrows(IllegalArgumentException.class, () -> service.update(id,
+        var failure = assertThrows(IllegalArgumentException.class, () -> service.update(id,
                 Map.of("version", 0, "issueStatus", "打开", "issueType", type), actor));
 
+        assertTrue(failure.getMessage().contains("合理差异"));
         assertEquals(before.get("version"), dao.find(id).get("version"));
+        assertEquals("修改代码", dao.find(id).get("issueType"));
+        assertEquals(0, dao.history(id).size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"新建", "重新打开", "延后修复", "修复待验证", "分析中"})
+    void rejectsReasonableDifferenceForOtherActionableStatuses(String status) {
+        var before = dao.findByIssueId("type-rule");
+        before.put("issueStatus", status);
+        dao.update(before);
+        long id = ((Number) before.get("id")).longValue();
+
+        assertThrows(IllegalArgumentException.class, () -> service.update(id,
+                Map.of("version", before.get("version"), "issueType", "合理差异"), actor));
+
+        assertEquals(before.get("version"), dao.find(id).get("version"));
+        assertEquals(status, dao.find(id).get("issueStatus"));
         assertEquals("修改代码", dao.find(id).get("issueType"));
         assertEquals(0, dao.history(id).size());
     }

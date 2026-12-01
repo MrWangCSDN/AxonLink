@@ -13,6 +13,12 @@ public final class ReplayDatabaseIssueTypes {
             "修改比对规则", "修改迁移规则", "修改代码", "前后交易差异", "参数问题",
             "迁移问题", "新老批量执行差异", "528生产版本差异", "数据问题", "规则差异", "其他问题");
 
+    public static List<String> allowedForStatus(String status) {
+        Set<String> types = "无需处理".equals(status) ? NO_ACTION : ACTIONABLE;
+        return ALL.stream().filter(type -> types.contains(type)
+                || ("打开".equals(status) && "合理差异".equals(type))).toList();
+    }
+
     private ReplayDatabaseIssueTypes() {
     }
 }
