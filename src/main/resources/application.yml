@@ -63,7 +63,7 @@ spring:
 axon-link:
   security:
     enabled: ${AXON_SECURITY_ENABLED:false}
-    # 启用登录保护时，允许匿名 GET 搜索链路节点和查询 view=overview 的交易概览；设为 false 要求登录。
+    # 启用登录保护时，允许匿名 GET 查询 MCP 的四种交易视图、节点搜索与关系、影响交易和源码片段。设为 false 要求登录。
     permit-anonymous-chain-queries: ${AXON_PERMIT_ANONYMOUS_CHAIN_QUERIES:true}
     user-search-base: ${LDAP_USER_BASE:OU=Users}
     # AD 使用 sAMAccountName；OpenLDAP 使用 uid。{0} 会被替换为登录用户名。

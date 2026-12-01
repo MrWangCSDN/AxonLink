@@ -23,7 +23,7 @@ public class SecurityProperties {
     /** 灰度开关，默认 false。false 时 Security 整套不装配，所有 /api/** 仍开放（向后兼容）。 */
     private boolean enabled = false;
 
-    /** 开启登录保护时，允许匿名 GET 搜索链路节点和查询交易概览。由随仓配置显式开启。 */
+    /** 开启登录保护时，允许匿名 GET 查询 MCP 链路视图、节点、影响交易及源码片段。随仓 YAML 显式开启。 */
     private boolean permitAnonymousChainQueries;
 
     /** LDAP 用户搜索 base（相对 spring.ldap.base），例如 {@code OU=Users}。 */

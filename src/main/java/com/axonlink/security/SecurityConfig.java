@@ -25,6 +25,7 @@ import org.springframework.web.servlet.handler.HandlerMappingIntrospector;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Spring Security 配置（LDAP B 档 · 灰度装配）。
@@ -38,7 +39,7 @@ import java.util.Map;
  *       SPA 首屏及登录页 {@code /} / {@code /login} / {@code /index.html} /
  *       {@code /assets/**} / {@code /monaco/**} /
  *       {@code /favicon*} / {@code /spd-bank-logo.png}</li>
- *   <li>按开关允许匿名 GET 搜索链路节点和读取交易概览，其余业务请求需登录。</li>
+ *   <li>按开关允许匿名访问链路 MCP 的五个只读查询。</li>
  *   <li>CSRF 禁用（内部应用 + 同源 + SameSite=Lax + JSON POST 已闭合主流攻击面）</li>
  *   <li>401 → JSON {@code {code:401, message:"未登录"}}</li>
  *   <li>注册 {@link DiiTokenBypassFilter} 在 {@link AuthorizationFilter} 之前，
@@ -51,6 +52,7 @@ import java.util.Map;
 public class SecurityConfig {
 
     private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
+    private static final Set<String> CHAIN_VIEWS = Set.of("overview", "components", "tables", "ordered");
 
     /** axon-link.security.* 自定义配置。 */
     private final SecurityProperties sp;
@@ -164,12 +166,22 @@ public class SecurityConfig {
                     auth.requestMatchers(PUBLIC_PATHS).permitAll();
                     if (sp.isPermitAnonymousChainQueries()) {
                         var mvc = new MvcRequestMatcher.Builder(introspector);
-                        auth.requestMatchers(mvc.pattern(HttpMethod.GET, "/api/flowtran/nodes/search")).permitAll();
+                        auth.requestMatchers(
+                                mvc.pattern(HttpMethod.GET, "/api/flowtran/nodes/search"),
+                                mvc.pattern(HttpMethod.GET, "/api/flowtran/nodes/relations"),
+                                mvc.pattern(HttpMethod.GET, "/api/flowtran/impact/transactions")
+                        ).permitAll();
                         var transactionChain = mvc.pattern(HttpMethod.GET, "/api/flowtran/transactions/{txId}/chain");
-                        // 同一路径也承载工作台完整链路，只有明确请求单个 overview 视图才允许匿名读取。
+                        // 工作台完整链路共用此路径，MCP 调用总是携带一个明确的视图。
                         auth.requestMatchers(new AndRequestMatcher(transactionChain, request -> {
                             String[] views = request.getParameterValues("view");
-                            return views != null && views.length == 1 && "overview".equals(views[0]);
+                            return views != null && views.length == 1 && CHAIN_VIEWS.contains(views[0]);
+                        })).permitAll();
+                        // 工作台按 filePath 读取整文件，MCP 只按图中的 sourceRef 读取片段。
+                        auth.requestMatchers(new AndRequestMatcher(mvc.pattern(HttpMethod.GET, "/api/source"), request -> {
+                            String[] refs = request.getParameterValues("sourceRef");
+                            return refs != null && refs.length == 1 && !refs[0].isBlank()
+                                    && request.getParameter("filePath") == null;
                         })).permitAll();
                     }
                     auth.anyRequest().authenticated();
