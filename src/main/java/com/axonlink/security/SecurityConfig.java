@@ -149,6 +149,9 @@ public class SecurityConfig {
                                                    DiiTokenBypassFilter diiFilter,
                                                    HandlerMappingIntrospector introspector) throws Exception {
         http
+                // 仅内嵌讲解报告允许同源 iframe；其它路径仍保留默认 DENY。
+                .headers(headers -> headers.frameOptions(frame -> frame.disable())
+                        .addHeaderWriter(new FeatureDemoFrameOptionsHeaderWriter()))
                 // ① CSRF 禁用：内部应用 + 同源 + SameSite=Lax + JSON POST，无传统 CSRF 风险
                 .csrf(csrf -> csrf.disable())
                 // ② 认证提供器：仅 LDAP（B 档无其它来源）

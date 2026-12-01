@@ -35,6 +35,9 @@ public class PermissiveSecurityConfig {
     @Bean
     public SecurityFilterChain permissiveFilterChain(HttpSecurity http) throws Exception {
         http
+                // 与启用认证时共用精确报告路径策略；其它路径仍保留默认 DENY。
+                .headers(headers -> headers.frameOptions(frame -> frame.disable())
+                        .addHeaderWriter(new FeatureDemoFrameOptionsHeaderWriter()))
                 // 允许所有请求，无需任何认证
                 .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
                 // 禁用 CSRF —— 与 enabled=true 路径一致，且避免对原有 POST 接口的影响
