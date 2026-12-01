@@ -124,6 +124,51 @@ class ReplayDatabaseComparisonControllerTest {
     }
 
     @Test
+    void customSqlDraftPreparationRequiresHumanLogin() throws Exception {
+        mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/prepare-draft")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sql\":\"select id from source_table\",\"compareLimit\":10,"
+                                + "\"resultKeyColumns\":[\"id\"],\"resultColumns\":[{\"columnName\":\"id\",\"columnLabel\":\"ID\"}]}"))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void customSqlDraftPreparationReturnsSqlAndPhysicalSourceWithTheLabelMapping() throws Exception {
+        when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
+        when(service.prepareCustomSqlDraft(any(), any())).thenReturn(
+                new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft(
+                        "SELECT id AS \"ID\" FROM source_table ORDER BY \"ID\" LIMIT 10", "source_table"));
+
+        mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/prepare-draft")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sql\":\"select id as \\\"ID\\\" from source_table\",\"compareLimit\":10,"
+                                + "\"resultKeyColumns\":[\"id\"],\"resultColumns\":[{\"columnName\":\"id\",\"columnLabel\":\"ID\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.sourceTableName").value("source_table"))
+                .andExpect(jsonPath("$.data.sql").value("SELECT id AS \"ID\" FROM source_table ORDER BY \"ID\" LIMIT 10"));
+
+        var captor = ArgumentCaptor.forClass(com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest.class);
+        verify(service).prepareCustomSqlDraft(captor.capture(), any());
+        assertEquals(10L, captor.getValue().compareLimit());
+        assertEquals("ID", captor.getValue().resultColumns().get(0).columnLabel());
+    }
+
+    @Test
+    void customSqlDraftPreparationReportsAnUnconvertibleScopeAs422() throws Exception {
+        when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
+        when(service.prepareCustomSqlDraft(any(), any())).thenThrow(
+                new ReplayDatabaseComparisonGenerationException(HttpStatus.UNPROCESSABLE_ENTITY,
+                        "CUSTOM_SQL_DRAFT_INVALID", "SQL 已有 LIMIT，无法自动带入历史范围", null));
+
+        mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/prepare-draft")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"sql\":\"select id from source_table limit 5\",\"compareLimit\":10}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.data.errorCode").value("CUSTOM_SQL_DRAFT_INVALID"));
+    }
+
+    @Test
     void customSqlConfigurationsReturnAnArrayForTheSuppliedSql() throws Exception {
         when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
         String sql = "select id from source_table";

@@ -36,6 +36,41 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
     private ReplayDatabaseComparisonVersionService versionService;
 
     @Test
+    void preparesDraftsAndReportsUnconvertibleScopesWithoutWritingRegistrationsOrAudits() {
+        service.setCustomSqlAnalyzer(new ReplayDatabaseComparisonCustomSqlAnalyzer(null, null, null));
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "ID", "bigint", 1));
+
+        var draft = service.prepareCustomSqlDraft(new ReplayDbCompareCustomSqlDraftRequest(
+                "select id as \"ID\" from source_table order by amount desc", 5L, List.of("id"), columns), operator());
+
+        assertEquals("source_table", draft.sourceTableName());
+        assertTrue(draft.sql().replaceAll("\\s+", " ").endsWith("ORDER BY \"ID\" LIMIT 5"));
+        var failure = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.prepareCustomSqlDraft(new ReplayDbCompareCustomSqlDraftRequest(
+                        "select id from source_table limit 7", 5L, List.of("id"), columns), operator()));
+        assertEquals(org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, failure.status());
+        assertEquals("CUSTOM_SQL_DRAFT_INVALID", failure.errorCode());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_registration", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event", Integer.class));
+    }
+
+    @Test
+    void rejectsTwoLimitSourcesOnSaveBeforeLookingUpBaseMetadataOrWritingAnything() {
+        service.setCustomSqlAnalyzer(new ReplayDatabaseComparisonCustomSqlAnalyzer(null, null, null));
+        var limited = new ReplayDbCompareCustomSqlSaveRequest("限量", "source_table", SQL + " limit 5",
+                List.of("id", "total_amt"), List.of("id"), null, 10L, 1, 100);
+
+        var failure = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.createCustomSql(limited, operator()));
+
+        assertEquals(org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY, failure.status());
+        assertEquals("CUSTOM_SQL_INVALID", failure.errorCode());
+        assertTrue(failure.getMessage().contains("不能同时"));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_registration", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event", Integer.class));
+    }
+
+    @Test
     void configurationsUseTheAnalyzedSchemaAndSourceAndRetainRepairableRecords() {
         var original = ordinaryRegistration();
         var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
@@ -400,6 +435,29 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
         assertTrue(new String(generator.generateNew(generated.versionNo(), snapshot).sqlContent(), java.nio.charset.StandardCharsets.UTF_8).contains("sum(amount)"));
         service.updateCustomSql(first.id(), request("变更", SQL.replace("sum(amount)", "sum(amount * 2)"), first.version(), "source_table", 1), operator());
         assertEquals(SQL, versions.findCompleteSnapshot(versions.findStoredVersion(generated.versionNo()).id()).get(0).customSql().sql());
+    }
+
+    @Test
+    void fullVersionFreezesTheSqlOwnedLimitAndExportsItInsideBothSideWrappers() {
+        String limited = SQL + " order by id limit 7";
+        var first = service.createCustomSql(request("SQL限量", limited, null, "source_table", 1), operator());
+        var generated = versionService.generate("secret", "secret", operator());
+        var versionId = versions.findStoredVersion(generated.versionNo()).id();
+        var snapshot = versions.findCompleteSnapshot(versionId);
+        assertNull(snapshot.get(0).compareLimit());
+        assertEquals(limited, snapshot.get(0).customSql().sql());
+        var generator = new ReplayDatabaseComparisonConfigScriptGenerator();
+        for (var script : List.of(generator.generate(generated.versionNo(), snapshot),
+                generator.generateNew(generated.versionNo(), snapshot),
+                generator.generateNamed("profile", snapshot, Map.of("source_table", 64)))) {
+            String output = new String(script.sqlContent(), java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(output.contains("LIMIT 7\n) result_q) orig"));
+            assertTrue(output.contains("LIMIT 7\n) result_q) dest"));
+            assertFalse(output.contains(") result_q order by"));
+        }
+        service.updateCustomSql(first.id(), request("修改当前", SQL + " order by id limit 3",
+                first.version(), "source_table", 1), operator());
+        assertEquals(limited, versions.findCompleteSnapshot(versionId).get(0).customSql().sql());
     }
 
     @Test

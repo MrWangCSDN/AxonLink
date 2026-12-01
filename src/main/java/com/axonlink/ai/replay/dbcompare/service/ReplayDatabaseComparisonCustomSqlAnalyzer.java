@@ -6,6 +6,8 @@ import com.alibaba.druid.sql.ast.SQLObject;
 import com.alibaba.druid.sql.ast.SQLStatement;
 import com.alibaba.druid.sql.ast.SQLCurrentTimeExpr;
 import com.alibaba.druid.sql.ast.SQLExpr;
+import com.alibaba.druid.sql.ast.SQLLimit;
+import com.alibaba.druid.sql.ast.SQLOrderBy;
 import com.alibaba.druid.sql.ast.expr.SQLAggregateExpr;
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
 import com.alibaba.druid.sql.ast.expr.SQLCastExpr;
@@ -29,6 +31,8 @@ import com.alibaba.druid.sql.dialect.postgresql.visitor.PGASTVisitorAdapter;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
@@ -36,6 +40,7 @@ import com.axonlink.ai.replay.dbcompare.persistence.ReplayBaseDataSourceRegistry
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -136,6 +141,12 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     public PreparedSql prepare(String sql, List<String> fieldNames,
                                List<String> resultKeyColumns, Long compareLimit) {
         scopeCompiler.compile(null, compareLimit, List.of());
+        if (compareLimit != null) {
+            ParsedSql parsed = parseSql(sql);
+            if (parsed.select().getLimit() != null || parsed.query().getLimit() != null) {
+                throw new IllegalArgumentException("SQL LIMIT 不能同时与独立比对条数配置使用，请先将历史范围带入 SQL");
+            }
+        }
         List<String> selected = selectedNames(fieldNames, "至少选择一个比对字段");
         List<String> keys = selectedNames(resultKeyColumns, "至少选择一个结果比对键");
         if (!selected.containsAll(keys)) {
@@ -160,6 +171,44 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", keys));
     }
 
+    public ReplayDbCompareCustomSqlDraft prepareDraft(ReplayDbCompareCustomSqlDraftRequest request) {
+        ParsedSql parsed = parseSql(request.sql());
+        if (request.compareLimit() == null) {
+            return new ReplayDbCompareCustomSqlDraft(parsed.sql(), parsed.sourceTableName());
+        }
+        var limit = new SQLLimit(new SQLIntegerExpr(request.compareLimit()));
+        validateLimit(limit);
+        if (parsed.select().getLimit() != null || parsed.query().getLimit() != null) {
+            throw new IllegalArgumentException("SQL 已有 LIMIT，无法自动带入历史范围，请先修正 SQL 后重试");
+        }
+        if (parsed.query() instanceof PGSelectQueryBlock pg
+                && pg.getDistinctOn() != null && !pg.getDistinctOn().isEmpty()) {
+            throw new IllegalArgumentException("DISTINCT ON 的行选择依赖原排序，无法自动带入历史范围，请修改 SQL 后重试");
+        }
+        List<String> keys = selectedNames(request.resultKeyColumns(), "历史范围缺少完整结果比对键");
+        Map<String, String> labels = new LinkedHashMap<>();
+        for (ReplayDbCompareSqlColumn column : request.resultColumns()) {
+            String name = canonicalColumnName(column.columnLabel());
+            if (!name.equals(column.columnName()) || labels.putIfAbsent(name, column.columnLabel()) != null) {
+                throw new IllegalArgumentException("历史范围的结果字段标签无效或重复，请重新解析 SQL");
+            }
+        }
+        SQLOrderBy orderBy = new SQLOrderBy();
+        for (String key : keys) {
+            String label = labels.get(key);
+            if (label == null) {
+                throw new IllegalArgumentException("历史范围的结果比对键缺少字段标签：" + key);
+            }
+            orderBy.addItem(new SQLIdentifierExpr("\"" + label.replace("\"", "\"\"") + "\""));
+        }
+        // Legacy execution ordered the projected result by keys, independently of the query's own ORDER BY.
+        parsed.select().setOrderBy(null);
+        parsed.query().setOrderBy(orderBy);
+        parsed.query().setLimit(limit);
+        ParsedSql prepared = parseSql(SQLUtils.toSQLString(parsed.select(), DbType.postgresql));
+        return new ReplayDbCompareCustomSqlDraft(prepared.sql(), prepared.sourceTableName());
+    }
+
     static ParsedSql parseSql(String sql) {
         requireSqlSize(sql);
         List<SQLStatement> statements;
@@ -176,7 +225,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             throw new IllegalArgumentException("暂不支持 WITH、UNION 或子查询");
         }
         String tableName = sourceTableName(query);
-        validateClauses(select, query);
+        validateClauses(select, query, true);
         Set<SQLSelect> allowedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<String> referencedTables = new LinkedHashSet<>();
         referencedTables.add(tableName);
@@ -219,7 +268,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         statement.setAfterSemi(false);
         String normalized = SQLUtils.toSQLString(statement, DbType.postgresql).trim();
         requireSqlSize(normalized);
-        return new ParsedSql(normalized, tableName, query, referencedTables);
+        return new ParsedSql(normalized, tableName, query, referencedTables, select);
     }
 
     private static String sourceTableName(SQLSelectQueryBlock query) {
@@ -245,7 +294,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     || !(nested.getQuery() instanceof SQLSelectQueryBlock query)) {
                 throw new IllegalArgumentException("EXISTS 内层仅支持单个基础表 SELECT 查询");
             }
-            validateClauses(nested, query);
+            validateClauses(nested, query, false);
             if (query.getDistionOption() != 0 || query.getGroupBy() != null
                     || query.getOrderBy() != null || nested.getOrderBy() != null
                     || query.getSelectList().size() != 1) {
@@ -285,12 +334,19 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         return operator == SQLBinaryOperator.BooleanAnd || operator == SQLBinaryOperator.BooleanOr;
     }
 
-    private static void validateClauses(SQLSelect select, SQLSelectQueryBlock query) {
-        if (select.getLimit() != null || select.getOffset() != null || select.getRowCount() != null
-                || query.getLimit() != null || query.getOffset() != null || query.getFirst() != null
+    private static void validateClauses(SQLSelect select, SQLSelectQueryBlock query, boolean outer) {
+        if (select.getOffset() != null || select.getRowCount() != null
+                || query.getOffset() != null
+                || select.getLimit() != null && select.getLimit().getOffset() != null
+                || query.getLimit() != null && query.getLimit().getOffset() != null
                 || query instanceof PGSelectQueryBlock pg && pg.getFetch() != null) {
-            throw new IllegalArgumentException("请使用比对条数配置，SQL 中不支持 LIMIT、OFFSET 或 FETCH");
+            throw new IllegalArgumentException("SQL 中不支持 OFFSET 或 FETCH，请使用外层 LIMIT 正整数");
         }
+        if (!outer && (select.getLimit() != null || query.getLimit() != null)) {
+            throw new IllegalArgumentException("EXISTS 内层不支持 LIMIT");
+        }
+        validateLimit(select.getLimit());
+        validateLimit(query.getLimit());
         if (query.getInto() != null || query.isForUpdate() || query.isForShare()
                 || query instanceof PGSelectQueryBlock pg && pg.getForClause() != null) {
             throw new IllegalArgumentException("SQL 不支持 INTO 或加锁查询");
@@ -299,6 +355,18 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 || query.getQualify() != null || query.getStartWith() != null || query.getConnectBy() != null
                 || query.getHintsSize() != 0) {
             throw new IllegalArgumentException("SQL 包含暂不支持的查询子句");
+        }
+    }
+
+    private static void validateLimit(SQLLimit limit) {
+        if (limit == null) return;
+        if (!(limit.getRowCount() instanceof SQLIntegerExpr integer)
+                || limit.getBy() != null && !limit.getBy().isEmpty()) {
+            throw new IllegalArgumentException("SQL LIMIT 必须是 1 到 10000000 之间的正整数字面量");
+        }
+        BigInteger value = new BigInteger(integer.getNumber().toString());
+        if (value.signum() <= 0 || value.compareTo(BigInteger.valueOf(10_000_000L)) > 0) {
+            throw new IllegalArgumentException("SQL LIMIT 必须是 1 到 10000000 之间的正整数字面量");
         }
     }
 
@@ -375,7 +443,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
-    record ParsedSql(String sql, String sourceTableName, SQLSelectQueryBlock query, Set<String> referencedTableNames) {
+    record ParsedSql(String sql, String sourceTableName, SQLSelectQueryBlock query, Set<String> referencedTableNames,
+                     SQLSelect select) {
         ParsedSql {
             referencedTableNames = Collections.unmodifiableSet(new LinkedHashSet<>(referencedTableNames));
         }

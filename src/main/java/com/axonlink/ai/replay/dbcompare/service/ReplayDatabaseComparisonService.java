@@ -4,6 +4,8 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareChangeType;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlSaveRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis;
 import org.springframework.http.HttpStatus;
@@ -323,6 +325,18 @@ public class ReplayDatabaseComparisonService {
         result.put("reviserName", person == null ? "" : person.developer());
         result.put("groupOwnerName", person == null ? "" : person.technologyOwner());
         return result;
+    }
+
+    public ReplayDbCompareCustomSqlDraft prepareCustomSqlDraft(
+            ReplayDbCompareCustomSqlDraftRequest request,
+            ReplayIssueOperator operator) {
+        requireActor(operator);
+        try {
+            return customSqlAnalyzer.prepareDraft(request);
+        } catch (IllegalArgumentException exception) {
+            throw new ReplayDatabaseComparisonGenerationException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "CUSTOM_SQL_DRAFT_INVALID", exception.getMessage(), null);
+        }
     }
 
     public List<ReplayDbCompareRegistration> customSqlConfigurations(String sql, ReplayIssueOperator operator) {

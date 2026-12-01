@@ -4,6 +4,8 @@ import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonPropertie
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseColumnOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import com.axonlink.ai.replay.dbcompare.persistence.ReplayBaseDataSourceRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -239,7 +241,6 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             "select id from acct_master union select id from other_table",
             "with a as (select id from acct_master) select id from a",
             "select row_number() over (order by id) as n from acct_master",
-            "select id from acct_master limit 1",
             "select id from acct_master offset 1",
             "select id from acct_master fetch first 1 rows only",
             "select id from acct_master where id=?",
@@ -270,6 +271,111 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                 + "order by tenant_id");
 
         assertThat(result.resultColumns()).hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1, 7, 10_000_000})
+    void acceptsOuterIntegerLimitAndKeepsItInsideTheMetadataWrapper(long limit) throws Exception {
+        var result = analyzer.analyze("select tenant_id, amount as \"Total_Amount\" from acct_master "
+                + "order by tenant_id limit " + limit);
+
+        assertThat(result.sql()).endsWith("LIMIT " + limit);
+        verify(connection).prepareStatement("SELECT * FROM (\n" + result.sql() + "\n) result_q WHERE 1=0");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"limit 0", "limit -1", "limit 1.5", "limit all", "limit null",
+            "limit ?", "limit $1", "limit 10000001", "limit 9223372036854775808", "limit 1+1",
+            "limit 1 offset 0", "offset 1", "fetch first 1 rows only"})
+    void rejectsUnsupportedOuterLimitBeforeOpeningBaseConnection(String clause) {
+        assertThatThrownBy(() -> analyzer.analyze("select tenant_id from acct_master " + clause))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
+    }
+
+    @Test
+    void rejectsSqlAndLegacyLimitsTogetherBeforeOpeningBaseConnection() {
+        assertThatThrownBy(() -> analyzer.prepare("select tenant_id from acct_master limit 5",
+                List.of("tenant_id"), List.of("tenant_id"), 10L))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("不能同时");
+        verifyNoInteractions(registry);
+    }
+
+    @Test
+    void preparesLegacyLimitUsingExactCompositeResultLabelsWithoutOpeningBase() {
+        String sql = "select tenant_id as \"TENANT_ID\", item_id as \"Item_Id\", sum(amount) as \"Total_Amount\" "
+                + "from acct_master a where a.note='order by limit' and exists "
+                + "(select 1 from aux x where x.id=a.item_id) group by tenant_id,item_id "
+                + "having sum(amount)>0 order by sum(amount) desc";
+        var request = new ReplayDbCompareCustomSqlDraftRequest(sql, 25L,
+                List.of("item_id", "tenant_id"), List.of(
+                new ReplayDbCompareSqlColumn("tenant_id", "TENANT_ID", "varchar", 1),
+                new ReplayDbCompareSqlColumn("item_id", "Item_Id", "varchar", 2),
+                new ReplayDbCompareSqlColumn("total_amount", "Total_Amount", "numeric", 3)));
+
+        var result = analyzer.prepareDraft(request);
+
+        assertThat(result.sourceTableName()).isEqualTo("acct_master");
+        assertThat(result.sql().replaceAll("\\s+", " "))
+                .contains("sum(amount) AS \"Total_Amount\"", "a.note = 'order by limit'", "EXISTS (", "x.id = a.item_id",
+                        "GROUP BY tenant_id, item_id", "HAVING sum(amount) > 0")
+                .endsWith("ORDER BY \"Item_Id\", \"TENANT_ID\" LIMIT 25")
+                .doesNotContain("ORDER BY sum(amount)");
+        verifyNoInteractions(registry, metadataService);
+    }
+
+    @Test
+    void preparesSqlWithoutLegacyLimitWithoutInventingAnOrderOrLosingItsOwnLimit() {
+        var result = analyzer.prepareDraft(new ReplayDbCompareCustomSqlDraftRequest(
+                "select tenant_id from acct_master order by tenant_id desc limit 7;", null, null, null));
+
+        assertThat(result.sql().replaceAll("\\s+", " ")).endsWith("ORDER BY tenant_id DESC LIMIT 7");
+        assertThat(result.sourceTableName()).isEqualTo("acct_master");
+        verifyNoInteractions(registry, metadataService);
+    }
+
+    @Test
+    void refusesToOverwriteAnExistingSqlLimitWithTheLegacyLimit() {
+        assertThatThrownBy(() -> analyzer.prepareDraft(new ReplayDbCompareCustomSqlDraftRequest(
+                "select tenant_id from acct_master order by tenant_id desc limit 7", 25L,
+                List.of("tenant_id"), List.of(new ReplayDbCompareSqlColumn("tenant_id", "tenant_id", "varchar", 1)))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("已有 LIMIT");
+        verifyNoInteractions(registry, metadataService);
+    }
+
+    @Test
+    void refusesToChangeDistinctOnRowSelectionWhenFoldingTheLegacyOrder() {
+        assertThatThrownBy(() -> analyzer.prepareDraft(new ReplayDbCompareCustomSqlDraftRequest(
+                "select distinct on (tenant_id) tenant_id, item_id from acct_master "
+                        + "order by tenant_id, item_id desc", 25L, List.of("tenant_id", "item_id"), List.of(
+                new ReplayDbCompareSqlColumn("tenant_id", "tenant_id", "varchar", 1),
+                new ReplayDbCompareSqlColumn("item_id", "item_id", "varchar", 2)))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("DISTINCT ON");
+        verifyNoInteractions(registry, metadataService);
+    }
+
+    @Test
+    void refusesUnreliableLegacyOrderingMetadataAndInvalidLimitsWithoutOpeningBase() {
+        String sql = "select tenant_id from acct_master";
+        var columns = List.of(new ReplayDbCompareSqlColumn("tenant_id", "TENANT_ID", "varchar", 1));
+        var invalid = List.of(
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 0L, List.of("tenant_id"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, -1L, List.of("tenant_id"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 10_000_001L, List.of("tenant_id"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of(), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("tenant_id", "tenant_id"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("other_id"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("tenant_id;select"), columns),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("tenant_id"), List.of()),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("tenant_id"), List.of(
+                        new ReplayDbCompareSqlColumn("tenant_id", "Other_Id", "varchar", 1))),
+                new ReplayDbCompareCustomSqlDraftRequest(sql, 5L, List.of("tenant_id"), List.of(
+                        columns.get(0), new ReplayDbCompareSqlColumn("tenant_id", "tenant_id", "varchar", 2))));
+
+        for (var request : invalid) {
+            assertThatThrownBy(() -> analyzer.prepareDraft(request)).isInstanceOf(IllegalArgumentException.class);
+        }
+        verifyNoInteractions(registry, metadataService);
     }
 
     @Test

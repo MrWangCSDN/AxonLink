@@ -2,6 +2,8 @@ package com.axonlink.ai.replay.dbcompare.controller;
 
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbComparePartitioningRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlSaveRequest;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
 import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonPartitionForbiddenException;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 
@@ -207,6 +209,13 @@ public class ReplayDatabaseComparisonController {
     public R<Map<String, Object>> analyzeCustomSql(@RequestBody Map<String, String> body,
                                                   HttpServletRequest request) {
         return R.ok(service.analyzeCustomSql(body.get("sql"), requireRegistrationOperator(request)));
+    }
+
+    @PostMapping("/custom-sql/prepare-draft")
+    public R<ReplayDbCompareCustomSqlDraft> prepareCustomSqlDraft(
+            @RequestBody ReplayDbCompareCustomSqlDraftRequest body,
+            HttpServletRequest request) {
+        return R.ok(service.prepareCustomSqlDraft(body, requireRegistrationOperator(request)));
     }
 
     @PostMapping("/custom-sql/configurations")
