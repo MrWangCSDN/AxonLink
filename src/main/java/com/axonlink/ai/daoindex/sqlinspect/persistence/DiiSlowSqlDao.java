@@ -151,6 +151,13 @@ public class DiiSlowSqlDao {
 
     // ── 页面列表（聚合行直查，无窗口函数）──
 
+    /** 台账与轮次分析共用低频门槛。alias 是查询定义中的表别名。 */
+    public String listFrequencyFilter(String alias, List<Object> args) {
+        if (hideExecCountLte <= 0) return "";
+        args.add(hideExecCountLte);
+        return " AND " + alias + ".exec_count > ? ";
+    }
+
     /** 过滤条件拼装（domain / bizType / keyword / whitelistStatus / optimizeStatus / initiator / round / approverUser）。 */
     private void appendFilters(StringBuilder sb, List<Object> args,
                                String domain, String bizType, String keyword,
@@ -161,9 +168,8 @@ public class DiiSlowSqlDao {
         // 不区分状态——白名单在途/已通过、已优化、未生效同样过滤（低频即噪音）。
         // 例外（2026-07-16 修正）：「该我审批」视图（approverUser 非空，铃铛跳转）不过滤——
         // 慢SQL审批的唯一入口就是本列表，低频也得能审完，否则在途申请永远卡死。
-        if (hideExecCountLte > 0 && (approverUser == null || approverUser.isBlank())) {
-            sb.append(" AND s.exec_count > ? ");
-            args.add(hideExecCountLte);
+        if (approverUser == null || approverUser.isBlank()) {
+            sb.append(listFrequencyFilter("s", args));
         }
         if (domain != null && !domain.isBlank()) { sb.append(" AND s.domain = ? "); args.add(domain.trim()); }
         if (bizType != null && !bizType.isBlank()) { sb.append(" AND s.biz_type = ? "); args.add(bizType.trim()); }

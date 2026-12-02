@@ -47,15 +47,25 @@ public class SlowSqlAiReportController {
         return R.ok(service.save(runId, targetId, result));
     }
 
+    @GetMapping("/observations")
+    public R<Map<String, Object>> observations(@RequestParam String round,
+                                               @RequestParam(required = false) String serviceName,
+                                               @RequestParam(required = false) String abstractHash,
+                                               @RequestParam(defaultValue = "1") int page,
+                                               @RequestParam(defaultValue = "50") int size) {
+        return R.ok(service.roundObservations(round, serviceName, abstractHash, page, size));
+    }
+
     @GetMapping("/report")
     public R<Map<String, Object>> report(@RequestParam(required = false) LocalDate weekStart,
                                          @RequestParam(required = false) String round,
                                          @RequestParam(required = false) Long runId,
                                          @RequestParam(required = false) String serviceName,
                                          @RequestParam(required = false) String abstractHash,
+                                         @RequestParam(defaultValue = "false") boolean ledgerView,
                                          @RequestParam(defaultValue = "1") int page,
                                          @RequestParam(defaultValue = "50") int size) {
-        return R.ok(service.report(weekStart, round, runId, serviceName, abstractHash, page, size));
+        return R.ok(service.report(weekStart, round, runId, serviceName, abstractHash, page, size, ledgerView));
     }
 
     @ExceptionHandler(ResponseStatusException.class)

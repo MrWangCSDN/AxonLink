@@ -171,9 +171,42 @@ public class SlowSqlAiReportService {
         });
     }
 
+    /** 按台账可见范围读取本轮采集记录，完整业务键定位时含低频行。 */
+    public Map<String, Object> roundObservations(String round, String serviceName, String abstractHash,
+                                                 int page, int size) {
+        long offset = offset(page, size);
+        String roundName = required(round, "轮次", 20);
+        return reads.execute(tx -> {
+            String scope = " FROM dii_slow_sql s WHERE s.round=? ";
+            List<Object> args = new ArrayList<>();
+            args.add(roundName);
+            scope += targetFilters("s", serviceName, abstractHash, true, args);
+            var summary = jdbc.queryForMap("""
+                    SELECT COUNT(*) AS total, COALESCE(SUM(s.exec_count),0) AS "execCount",
+                           COALESCE(MAX(s.max_time_cost_ms),0) AS "maxTimeMs"
+                    """ + scope, args.toArray());
+            args.add(size);
+            args.add(offset);
+            var items = jdbc.queryForList("""
+                    SELECT s.id AS "observationId", s.round, s.service_name AS "serviceName",
+                           s.abstract_hash AS "abstractHash", s.abstract_sql AS "abstractSql",
+                           s.domain, s.biz_type AS "bizType", s.max_time_cost_ms AS "maxTimeMs",
+                           s.exec_count AS "execCount", s.source_location AS "sourceLocation",
+                           s.repeat_rounds AS "repeatRounds", s.imported_at AS "importedAt"
+                    """ + scope + " ORDER BY s.max_time_cost_ms DESC,s.id LIMIT ? OFFSET ?", args.toArray());
+            return Map.of("summary", summary, "total", summary.get("total"), "items", items,
+                    "page", page, "size", size);
+        });
+    }
+
     /** 同一轮次选最新任务；指定 runId 时按该历史版本查看。汇总和分页取同一事务快照。 */
     public Map<String, Object> report(LocalDate weekStart, String round, Long runId, String serviceName,
                                       String abstractHash, int page, int size) {
+        return report(weekStart, round, runId, serviceName, abstractHash, page, size, false);
+    }
+
+    public Map<String, Object> report(LocalDate weekStart, String round, Long runId, String serviceName,
+                                      String abstractHash, int page, int size, boolean ledgerView) {
         long offset = offset(page, size);
         if (weekStart != null) monday(weekStart);
         return reads.execute(tx -> {
@@ -208,14 +241,8 @@ public class SlowSqlAiReportService {
                 scope += " AND r.id=? ";
                 args.add(runId);
             }
-            if (serviceName != null) {
-                scope += " AND t.service_name=? ";
-                args.add(serviceName.trim());
-            }
-            if (abstractHash != null && !abstractHash.isBlank()) {
-                scope += " AND t.abstract_hash=? ";
-                args.add(abstractHash.trim());
-            }
+            boolean currentRoundList = ledgerView && round != null && !round.isBlank() && weekStart == null && runId == null;
+            scope += targetFilters("t", serviceName, abstractHash, currentRoundList, args);
             var summary = jdbc.queryForMap("""
                     SELECT COUNT(*) AS total, COUNT(CASE WHEN t.status='PENDING' THEN 1 END) AS pending,
                            COUNT(CASE WHEN t.status='ANALYZED' THEN 1 END) AS analyzed,
@@ -239,6 +266,24 @@ public class SlowSqlAiReportService {
             report.put("size", size);
             return report;
         });
+    }
+
+    private String targetFilters(String alias, String serviceName, String abstractHash,
+                                 boolean ledgerView, List<Object> args) {
+        String filters = "";
+        if (serviceName != null) {
+            filters += " AND " + alias + ".service_name=? ";
+            args.add(serviceName.trim());
+        }
+        boolean hasHash = abstractHash != null && !abstractHash.isBlank();
+        if (hasHash) {
+            filters += " AND " + alias + ".abstract_hash=? ";
+            args.add(abstractHash.trim());
+        }
+        if (ledgerView && (serviceName == null || !hasHash)) {
+            filters += observations.listFrequencyFilter(alias, args);
+        }
+        return filters;
     }
 
     private static Map<String, Object> labelVersion(Map<String, Object> row) {
