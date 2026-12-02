@@ -72,6 +72,77 @@ class ReplayDatabaseComparisonDaoTest {
     }
 
     @Test
+    void sampleFiltersUseExactIntegersForPaginationCountsAndLinkedHeaderCandidates() throws Exception {
+        com.axonlink.ai.replay.dbcompare.ReplayDbCompareSampleLimitMigrationFixture.apply(jdbc);
+        String[] names = {"a_all", "b_zero", "c_default", "d_legacy", "e_max", "f_other", "g_deleted"};
+        int[] samples = {-1, 0, 100, 1000, 10000, 17, 0};
+        for (int i = 0; i < names.length; i++) {
+            long id = insert(names[i], "表", i == 5 ? "贷款组" : "存款组", "001", "张三", "101", "赵经理",
+                    LocalDate.of(2026, 9, 10), i == 6, field("id", "编号", 1, 1));
+            jdbc.update("UPDATE dii_replay_db_compare_registration SET sample_limit=? WHERE id=?", samples[i], id);
+        }
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var query = json.readValue("{\"sampleLimits\":[-1,0,10000],\"page\":1,\"size\":1}", ReplayDbCompareQuery.class);
+        var page = dao.search(query);
+        assertEquals(3, page.total());
+        assertEquals(List.of("b_zero"), page.items().stream().map(ReplayDbCompareListItem::tableName).toList());
+        assertEquals(0, page.items().get(0).sampleLimit());
+        assertEquals(3, dao.count(query));
+        assertEquals(3, dao.findMetadataCandidates(query).size());
+        assertEquals(6, dao.search(ReplayDbCompareQuery.empty(0, 20)).total());
+        assertEquals(0, dao.search(json.readValue("{\"sampleLimits\":[10],\"size\":20}", ReplayDbCompareQuery.class)).total());
+
+        var candidates = dao.headerFilterOptions(json.readValue(
+                "{\"targetColumn\":\"sampleLimit\",\"domains\":[\"存款组\"],\"sampleLimits\":[-1],\"maxPartitionNums\":[64]}",
+                ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(5, candidates.matchedRegistrationCount());
+        assertEquals(Map.of("-1", "全量", "0", "0", "100", "100", "1000", "1000", "10000", "10000"),
+                candidates.options().stream().collect(java.util.stream.Collectors.toMap(option -> option.value(), option -> option.label())));
+        assertTrue(candidates.options().stream().allMatch(option -> option.count() == 1));
+        for (String keyword : List.of("全量", "-1")) {
+            var matching = dao.headerFilterOptions(json.readValue(
+                    "{\"targetColumn\":\"sampleLimit\",\"keyword\":\"" + keyword + "\"}", ReplayDbCompareHeaderFilterRequest.class));
+            assertEquals(List.of("-1"), matching.options().stream().map(option -> option.value()).toList());
+        }
+        var numeric = dao.headerFilterOptions(json.readValue(
+                "{\"targetColumn\":\"sampleLimit\",\"keyword\":\"100\"}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(java.util.Set.of("100", "1000", "10000"), numeric.options().stream().map(option -> option.value()).collect(java.util.stream.Collectors.toSet()));
+        var limited = dao.headerFilterOptions(json.readValue(
+                "{\"targetColumn\":\"sampleLimit\",\"domains\":[\"存款组\"],\"limit\":2}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(5, limited.candidateCount());
+        assertEquals(2, limited.options().size());
+        assertTrue(limited.truncated());
+        var tables = dao.headerFilterOptions(json.readValue(
+                "{\"targetColumn\":\"tableName\",\"sampleLimits\":[-1,0]}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(2, tables.matchedRegistrationCount());
+        assertEquals(java.util.Set.of("a_all", "b_zero"), tables.options().stream().map(option -> option.value()).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    void nullableLegacySamplesDisplayAndFilterAs100WithoutChangingZeroOrStored1000() throws Exception {
+        long legacy = insert("a_null", "表", "存款组", "001", "张三", "101", "赵经理",
+                LocalDate.of(2026, 9, 10), false, field("id", "编号", 1, 1));
+        for (int sample : List.of(0, 100, 1000)) {
+            long id = insert("sample_" + sample, "表", "存款组", "001", "张三", "101", "赵经理",
+                    LocalDate.of(2026, 9, 10), false, field("id", "编号", 1, 1));
+            jdbc.update("UPDATE dii_replay_db_compare_registration SET sample_limit=? WHERE id=?", sample, id);
+        }
+        jdbc.execute("ALTER TABLE dii_replay_db_compare_registration ALTER COLUMN sample_limit DROP NOT NULL");
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET sample_limit=NULL WHERE id=?", legacy);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper()
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var query = json.readValue("{\"sampleLimits\":[100],\"size\":20}", ReplayDbCompareQuery.class);
+        assertEquals(2, dao.search(query).total());
+        assertTrue(dao.search(query).items().stream().allMatch(item -> item.sampleLimit() == 100));
+        assertTrue(dao.findMetadataCandidates(query).stream().allMatch(item -> item.sampleLimit() == 100));
+        assertEquals(100, dao.findByIdIncludingDeleted(legacy).sampleLimit());
+        var candidates = dao.headerFilterOptions(json.readValue("{\"targetColumn\":\"sampleLimit\"}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(Map.of("0", 1L, "100", 2L, "1000", 1L), candidates.options().stream()
+                .collect(java.util.stream.Collectors.toMap(option -> option.value(), option -> option.count())));
+    }
+
+    @Test
     void filtersMaximumsExactlyAndSelfExcludesOnlyTheMaximumHeaderCondition() {
         long account = insert("acct_master", "账户", "存款组", "001", "张三", "101", "赵经理", LocalDate.of(2026, 9, 10), false, field("acct_no", "账号", 1, 1));
         insert("customer_master", "客户", "存款组", "001", "张三", "101", "赵经理", LocalDate.of(2026, 9, 10), false, field("id", "编号", 1, 1));

@@ -681,7 +681,7 @@ public class ReplayDatabaseComparisonService {
                         query.reviserEmpNos(), query.groupOwnerEmpNos(),
                         query.registeredDateFrom(), query.registeredDateTo(),
                         query.page(), query.size(), query.metadataStatuses(),
-                        List.of(), query.fieldNames(), query.registeredDates(), query.whereConditionValues(), query.maxPartitionNums());
+                        List.of(), query.fieldNames(), query.registeredDates(), query.whereConditionValues(), query.maxPartitionNums(), query.sampleLimits());
         List<ReplayDbCompareListItem> matched = enrichMetadata(dao.findMetadataCandidates(candidateQuery)).stream()
                 .filter(item -> requestedTables.contains(identifier(item.tableName()))
                         || requestedStatuses.stream().anyMatch(status ->
@@ -1189,7 +1189,7 @@ public class ReplayDatabaseComparisonService {
                 null, query.fieldKeyword(), query.domains(), query.reviserEmpNos(),
                 query.groupOwnerEmpNos(), query.registeredDateFrom(), query.registeredDateTo(),
                 0, 1, List.of(), query.tableNames(), query.fieldNames(),
-                query.registeredDates(), query.whereConditionValues(), query.maxPartitionNums());
+                query.registeredDates(), query.whereConditionValues(), query.maxPartitionNums(), query.sampleLimits());
     }
 
     public RegistrationState registrationState(String tableName) {

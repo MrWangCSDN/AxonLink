@@ -60,6 +60,69 @@ class ReplayDatabaseComparisonVersionDaoTest {
     }
 
     @Test
+    void frozenSamplesUseExactFiltersAndLinkedSelfExcludingHeaderCandidates() throws Exception {
+        com.axonlink.ai.replay.dbcompare.ReplayDbCompareSampleLimitMigrationFixture.apply(jdbc);
+        long version = dao.insertVersion("sample-version", "c".repeat(64), 5, 5, "100", "张三", now);
+        int[] samples = {-1, 0, 100, 1000, 10000};
+        for (int i = 0; i < samples.length; i++) {
+            var input = registration(i + 1L, 1L, "table_" + i, "表", i == 4 ? "贷款组" : "存款组", "100", "张三",
+                    List.of(field("id", "编号", 1, true, 1))).withSampleLimit(samples[i]);
+            long table = dao.insertVersionTable(version, input);
+            dao.insertVersionFields(table, input.fields());
+        }
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var page = dao.searchVersion("sample-version", json.readValue(
+                "{\"sampleLimits\":[-1,0,10000],\"page\":1,\"size\":1}", ReplayDbCompareVersionQuery.class));
+        assertEquals(3, page.total());
+        assertEquals("table_1", page.items().get(0).tableName());
+        assertEquals(0, page.items().get(0).sampleLimit());
+        var candidates = dao.versionHeaderFilterOptions("sample-version", json.readValue(
+                "{\"targetColumn\":\"sampleLimit\",\"domains\":[\"存款组\"],\"sampleLimits\":[-1],\"maxPartitionNums\":[64]}",
+                ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(4, candidates.matchedRegistrationCount());
+        assertEquals(java.util.Map.of("-1", "全量", "0", "0", "100", "100", "1000", "1000"), candidates.options().stream()
+                .collect(java.util.stream.Collectors.toMap(option -> option.value(), option -> option.label())));
+        for (String keyword : List.of("全量", "-1")) {
+            var all = dao.versionHeaderFilterOptions("sample-version", json.readValue(
+                    "{\"targetColumn\":\"sampleLimit\",\"keyword\":\"" + keyword + "\"}", ReplayDbCompareHeaderFilterRequest.class));
+            assertEquals(List.of("-1"), all.options().stream().map(option -> option.value()).toList());
+        }
+        var numeric = dao.versionHeaderFilterOptions("sample-version", json.readValue(
+                "{\"targetColumn\":\"sampleLimit\",\"keyword\":\"100\"}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(java.util.Set.of("100", "1000", "10000"), numeric.options().stream().map(option -> option.value()).collect(java.util.stream.Collectors.toSet()));
+        var tables = dao.versionHeaderFilterOptions("sample-version", json.readValue(
+                "{\"targetColumn\":\"tableName\",\"sampleLimits\":[-1,0]}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(2, tables.matchedRegistrationCount());
+        assertEquals(java.util.Set.of("table_0", "table_1"), tables.options().stream().map(option -> option.value()).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    void nullableSnapshotSamplesShare100CandidatesAndKeepZeroAndHistorical1000() throws Exception {
+        long version = dao.insertVersion("null-sample-version", "c".repeat(64), 4, 4, "100", "张三", now);
+        long nullTable = 0;
+        for (int sample : List.of(0, 100, 1000, 17)) {
+            var input = registration(sample + 1L, 1L, "table_" + sample, "表", "存款组", "100", "张三",
+                    List.of(field("id", "编号", 1, true, 1))).withSampleLimit(sample);
+            long table = dao.insertVersionTable(version, input);
+            dao.insertVersionFields(table, input.fields());
+            if (sample == 17) nullTable = table;
+        }
+        jdbc.execute("ALTER TABLE dii_replay_db_compare_version_table ALTER COLUMN sample_limit DROP NOT NULL");
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET sample_limit=NULL WHERE id=?", nullTable);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper()
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var page = dao.searchVersion("null-sample-version", json.readValue("{\"sampleLimits\":[100],\"size\":20}", ReplayDbCompareVersionQuery.class));
+        assertEquals(2, page.total());
+        assertTrue(page.items().stream().allMatch(item -> item.sampleLimit() == 100));
+        assertEquals(100, dao.findCompleteSnapshot(version).stream().filter(item -> item.tableName().equals("table_17")).findFirst().orElseThrow().sampleLimit());
+        var candidates = dao.versionHeaderFilterOptions("null-sample-version", json.readValue(
+                "{\"targetColumn\":\"sampleLimit\"}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(java.util.Map.of("0", 1L, "100", 2L, "1000", 1L), candidates.options().stream()
+                .collect(java.util.stream.Collectors.toMap(option -> option.value(), option -> option.count())));
+    }
+
+    @Test
     void freezesOrdinaryConfigurationCodeSourceAndNameAcrossBothSnapshotReadersAndCopies() {
         long version = dao.insertVersion("multi-version", "c".repeat(64), 1, 1, "100", "张三", now);
         var input = registration(1L, 1L, "acct_master_1", "账户", "存款组", "100", "张三",

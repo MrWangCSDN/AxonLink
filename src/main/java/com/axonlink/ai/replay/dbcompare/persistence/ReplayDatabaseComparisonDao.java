@@ -131,7 +131,7 @@ public class ReplayDatabaseComparisonDao {
                         row.getString("where_condition_json") != null,
                         nullableLong(row, "compare_limit"), null, List.of(),
                         decodeOrderingPrimaryKeys(row.getString("order_by_primary_keys_json")))
-                                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(row.getInt("sample_limit")).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
+                                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
                                 .withCustomSql(readCustomSql(row)).withConfigurationIdentity(readConfigurationIdentity(row)),
                 arguments.toArray());
         ReplayDbCompareGlobalCounts globalCounts = findGlobalCounts();
@@ -179,7 +179,7 @@ public class ReplayDatabaseComparisonDao {
                         row.getString("where_condition_json") != null,
                         nullableLong(row, "compare_limit"), null, List.of(),
                         decodeOrderingPrimaryKeys(row.getString("order_by_primary_keys_json")))
-                                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(row.getInt("sample_limit")).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
+                                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
                                 .withCustomSql(readCustomSql(row)).withConfigurationIdentity(readConfigurationIdentity(row)),
                 filter.arguments().toArray());
         return withFieldPreviews(items);
@@ -863,6 +863,11 @@ public class ReplayDatabaseComparisonDao {
                     .append(String.join(",", Collections.nCopies(query.maxPartitionNums().size(), "?"))).append(')');
             arguments.addAll(query.maxPartitionNums());
         }
+        if (!"sampleLimit".equals(excludedKey) && !query.sampleLimits().isEmpty()) {
+            sql.append(" AND COALESCE(r.sample_limit,100) IN (")
+                    .append(String.join(",", Collections.nCopies(query.sampleLimits().size(), "?"))).append(')');
+            arguments.addAll(query.sampleLimits());
+        }
         if (!"domainName".equals(excludedKey)) appendNullableValues(sql, arguments, "p.domain_name", query.domains());
         if (!"reviser".equals(excludedKey)) appendValues(sql, arguments, REVISER_FILTER_EXPRESSION, query.reviserEmpNos());
         if (!"groupOwner".equals(excludedKey)) appendNullableValues(sql, arguments, "p.technology_owner_emp_nos", query.groupOwnerEmpNos());
@@ -1052,7 +1057,7 @@ public class ReplayDatabaseComparisonDao {
                 conditionCodec.decode(row.getString("where_condition_json")),
                 nullableLong(row, "compare_limit"),
                 decodeOrderingPrimaryKeys(row.getString("order_by_primary_keys_json")), null)
-                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(row.getInt("sample_limit")).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
+                .withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
                                 .withCustomSql(readCustomSql(row)).withConfigurationIdentity(readConfigurationIdentity(row));
     }
 
@@ -1189,6 +1194,10 @@ public class ReplayDatabaseComparisonDao {
                 case "maxPartitionNum" -> new HeaderColumn(key,
                         "CONCAT('',r.max_partition_num)", "CONCAT('',r.max_partition_num)",
                         "CONCAT('',r.max_partition_num)", false);
+                case "sampleLimit" -> new HeaderColumn(key,
+                        "CONCAT('',COALESCE(r.sample_limit,100))",
+                        "CASE WHEN r.sample_limit=-1 THEN '全量' ELSE CONCAT('',COALESCE(r.sample_limit,100)) END",
+                        "CONCAT(COALESCE(r.sample_limit,100),' ',CASE WHEN r.sample_limit=-1 THEN '全量' ELSE '' END)", false);
                 case "registeredDate" -> new HeaderColumn(key,
                         "CASE WHEN r.registered_date IS NULL THEN '" + EMPTY_FILTER_VALUE + "' ELSE CAST(r.registered_date AS CHAR) END",
                         "CASE WHEN r.registered_date IS NULL THEN '空' ELSE CAST(r.registered_date AS CHAR) END",

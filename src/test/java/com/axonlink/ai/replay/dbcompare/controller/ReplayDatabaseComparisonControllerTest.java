@@ -99,6 +99,17 @@ class ReplayDatabaseComparisonControllerTest {
     }
 
     @Test
+    void rejectsInvalidSampleFilterJsonAtAllFourSearchAndCandidateEndpoints() throws Exception {
+        String base = "/api/ai/parallel-replay/database-comparison-fields";
+        for (String suffix : List.of("/search", "/header-filter-options", "/versions/v1/search", "/versions/v1/header-filter-options")) {
+            mvc.perform(post(base + suffix).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"sampleLimits\":[100.5]}"))
+                    .andExpect(status().isBadRequest());
+        }
+        verifyNoInteractions(service, versionService);
+    }
+
+    @Test
     void rejectsInvalidMaximumJsonBeforeCallingAnySaveOrQueryService() throws Exception {
         String base = "/api/ai/parallel-replay/database-comparison-fields";
         for (String suffix : List.of("", "/custom-sql", "/1/reregister")) {

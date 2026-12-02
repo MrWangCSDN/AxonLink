@@ -1125,6 +1125,32 @@ class ReplayDatabaseComparisonServiceTest {
     }
 
     @Test
+    void sampleFiltersSurviveMetadataStatusOrTableSelectionAndSyntheticHeaderCounts() throws Exception {
+        for (String tableName : List.of("drift_a", "drift_b", "valid_a")) {
+            var created = service.create(save(tableName, "存款组", "101", List.of("acct_no"), null),
+                    new ReplayIssueOperator("creator", "创建人"));
+            jdbc.update("UPDATE dii_replay_db_compare_registration SET sample_limit=? WHERE id=?",
+                    "drift_b".equals(tableName) ? 0 : 100, created.id());
+        }
+        when(metadataService.inspectTables(any(Collection.class))).thenReturn(Map.of(
+                "drift_a", new ReplayBaseMetadataSnapshot(true, "drift_a", null, List.of()),
+                "drift_b", new ReplayBaseMetadataSnapshot(true, "drift_b", null, List.of()),
+                "valid_a", new ReplayBaseMetadataSnapshot(true, "valid_a", null,
+                        List.of(new ReplayBaseColumnOption("acct_no", "账号", 1, true)))));
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var result = service.search(json.readValue(
+                "{\"sampleLimits\":[100],\"metadataStatuses\":[\"MISSING_FIELDS\"],\"tableNames\":[\"valid_a\"],\"size\":20}", ReplayDbCompareQuery.class));
+        assertEquals(List.of("drift_a", "valid_a"), result.items().stream().map(ReplayDbCompareListItem::tableName).toList());
+        assertEquals(2, result.total());
+        var candidates = service.headerFilterOptions(json.readValue(
+                "{\"targetColumn\":\"tableName\",\"keyword\":\"比对字段母库中不存在\",\"sampleLimits\":[100]}", ReplayDbCompareHeaderFilterRequest.class));
+        assertEquals(1, candidates.options().size());
+        assertEquals(1, candidates.options().get(0).count());
+        assertEquals(ReplayDbCompareMetadataStatus.MISSING_FIELDS, candidates.options().get(0).metadataStatus());
+    }
+
+    @Test
     void tableNamesAndMetadataStatusesUseOrWithinTheSameColumn() {
         for (String tableName : List.of("drift_a", "removed_a", "valid_a")) {
             service.create(save(tableName, "存款组", "101", List.of("acct_no"), null),
