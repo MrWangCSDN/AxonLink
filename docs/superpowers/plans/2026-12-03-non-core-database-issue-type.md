@@ -32,8 +32,8 @@
 - [x] 后端TypeRules先RED：新10类、非核心各状态保存/历史/筛选、外围退休；Types最小更名后数据库问题整包GREEN。
 - [x] 前端Page先RED后GREEN：新目录、非核心保存与旧值重选保人工字段；专项/全套及独立构建。
 - [x] V103与v103脚本先RED旧脚本不满足→隔离MySQL完整GREEN，含全状态矩阵、历史、顺序、保护及守恒；核对两旧迁移12文件冻结。
-- [ ] 一轮新鲜只读审查，提交两main并核对远端。
-- [ ] 集成前端至实际后端static，交付新后端源码ZIP及独立V103迁移ZIP；核对CRC、hash、源文件与构建文件一致性，记录人工升级步骤与未内网执行。
+- [x] 一轮新鲜只读审查，提交两main并核对远端。
+- [x] 集成前端至实际后端static，交付新后端源码ZIP及独立V103迁移ZIP；核对CRC、hash、源文件与构建文件一致性，记录人工升级步骤与未内网执行。
 
 ## Ledger
 
@@ -45,3 +45,6 @@
 - V103本机隔离MySQL完整31/31、所有随机schema已删除；1类型×10状态的当前/历史三根、状态/审核/日期/元数据保留、版本、幂等、guard/备份/引擎/锁/回滚及101→102→103顺序均通过。报表问题数8→8、未处理1→1、分类数量守恒。root核对`/tmp/db-issue-types-v103-test.json`及源码SHA清单。
 - V103 SQL SHA256：`59c1836fb09ce456993efc7ab2d70eeb7df3036affca458e0c28fbc594759aa1`；原V101/V102及支持12文件原字节保持，保护SQL仅版本与映射改变。
 - 新鲜只读独立审查未发现可操作P1/P2，已确认交易隔离、旧迁移冻结、状态约束及迁移保护。
+- 两main已常规fast-forward推送并经`git ls-remote`核对：后端实现`49f210bb6afd6ff96dc20dca1b684b15421e32f9`、前端`ec0c3979cc63fbf1030b12d7b4c1108d58a6d865`，未force。
+- 最终前端已构建至实际后端static，237文件与测试独立构建逐字节一致；源码包1384文件与源工作区全相等，index8个本地资源存在，CRC/UTF8/安全唯一路径通过。交付目录`/Users/wangshanhe/.codex/visualizations/2026/11/26/01a2169f-b70f-70d1-a13f-9d9a23034f77/axon-noncore-20261203-sfz8bhdp/`，含新源码ZIP、V103迁移ZIP及外置verification/SHA；交付记录提交后再生成最终源码ZIP并重验。
+- 独立V103包CRC、8个内嵌hash、V103 canonical及V101/V102 prerequisite原字节核对通过，SHA256为`a27238b82b602f2d04ba2e4541b3dd318b120a612d6c8d6aef01aba67574a0d7`。已完成V102仅运行V103；其他按101→102→103完成缺失项后发布新包，全部在结果库人工执行，尚未内网部署或刷数。
