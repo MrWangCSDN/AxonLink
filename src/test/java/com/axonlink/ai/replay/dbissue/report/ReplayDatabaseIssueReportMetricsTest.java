@@ -6,7 +6,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.apache.poi.ss.usermodel.WorkbookFactory;
 
+import java.io.ByteArrayInputStream;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 
@@ -61,6 +63,88 @@ class ReplayDatabaseIssueReportMetricsTest {
         assertEquals(0, row(report, "存款组").previousUnrepairedIssueCount());
         assertTrue(report.notes().stream().anyMatch(note -> note.contains(PREVIOUS)));
         assertEquals(before, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history", Long.class));
+    }
+
+    @Test
+    void unrepairedIssueTypesAndCarryoverUseOneCohortWithoutChangingImportedMetrics() throws Exception {
+        batch(CURRENT, "2026-11-26 10:00:00");
+        batch(PREVIOUS, "2026-11-25 10:00:00");
+        configuration(1, "a", "公共组", 4);
+        configuration(2, "b", "存款组", 3);
+        issue(1, "a", "", 10, "");
+        issue(2, "a", "f0", 20, null);
+        issue(3, "a", "f1", 2, " \t ");
+        issue(4, "a", "f2", 3, "2026-11-27");
+        issue(5, "a", "f3", 4, "");
+        issue(6, "b", "", 2, "2026-11-27");
+        issue(7, "b", "f0", 0, "");
+        issue(8, "b", "f1", 2, "");
+        issue(9, "b", "f2", 3, "");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_type='修改代码' WHERE id IN (2,5)");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_type='合理差异',issue_status='无需处理' WHERE id=3");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_type='已完成分类',issue_status='打开' WHERE id=4");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='已修复' WHERE id=5");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='不参与比对' WHERE id=8");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_type='修改规则' WHERE id=9");
+        for (long id = 1; id <= 8; id++) history(id, PREVIOUS, raw(1), true);
+        history(9, PREVIOUS, raw(0), true);
+
+        var report = service.build(CURRENT);
+
+        assertEquals(5, report.total().issueCount());
+        assertEquals(4, row(report, "公共组").issueCount());
+        assertEquals(1, row(report, "存款组").issueCount());
+        assertEquals(1, report.total().unprocessedCount());
+        assertEquals(2L, report.total().typeCounts().get("修改代码"));
+        assertEquals(1L, report.total().typeCounts().get("合理差异"));
+        assertEquals(1L, report.total().typeCounts().get("修改规则"));
+        assertEquals(0L, report.total().typeCounts().get("已完成分类"));
+        for (var value : report.rows()) {
+            assertEquals(value.issueCount(), value.unprocessedCount()
+                    + value.typeCounts().values().stream().mapToLong(Long::longValue).sum());
+        }
+        assertEquals(4, report.total().previousUnrepairedIssueCount());
+        assertEquals(200, report.total().total528());
+        assertEquals(200, report.total().totalCcbs());
+        assertEquals(2, report.total().comparedTableCount());
+        assertEquals(32, report.total().fieldDifferenceCount());
+        assertEquals(7L, report.total().fieldCount());
+        assertEquals(2L, report.total().identicalFieldCount());
+        try (var workbook = WorkbookFactory.create(new ByteArrayInputStream(
+                new ReplayDatabaseIssueReportWorkbookWriter().write(report)))) {
+            var sheet = workbook.getSheet("领域汇总");
+            var total = sheet.getRow(sheet.getLastRowNum());
+            assertEquals(5, total.getCell(10).getNumericCellValue());
+            assertEquals(4, total.getCell(11).getNumericCellValue());
+            assertEquals(1, total.getCell(12).getNumericCellValue());
+            assertEquals(0.8, total.getCell(total.getLastCellNum() - 1).getNumericCellValue(), 0.00000001);
+        }
+    }
+
+    @Test
+    void historicalReportUsesCurrentRepairDateAndCountsUnclassifiedNoActionUntilTheDateIsFilled() {
+        batch(CURRENT, "2026-11-26 10:00:00");
+        batch(PREVIOUS, "2026-11-25 10:00:00");
+        configuration(1, "a", "公共组", 1);
+        issue(1, "a", "", 0, "");
+        issue(2, "a", "f0", 3, "2026-11-27");
+        history(1, PREVIOUS, raw(0), true);
+        history(2, PREVIOUS, raw(3), true);
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理' WHERE id=2");
+
+        var dated = service.build(PREVIOUS);
+        assertEquals(0, dated.total().issueCount());
+        assertEquals(0, dated.total().unprocessedCount());
+        assertEquals(3, dated.total().fieldDifferenceCount());
+
+        jdbc.update("UPDATE dii_replay_database_issue SET defect_repair_date=NULL WHERE id=2");
+        var undated = service.build(PREVIOUS);
+        assertEquals(1, undated.total().issueCount());
+        assertEquals(1, undated.total().unprocessedCount());
+        assertEquals(3, undated.total().fieldDifferenceCount());
+
+        jdbc.update("UPDATE dii_replay_database_issue SET defect_repair_date='2026-11-28' WHERE id=2");
+        assertEquals(0, service.build(PREVIOUS).total().issueCount());
     }
 
     @Test

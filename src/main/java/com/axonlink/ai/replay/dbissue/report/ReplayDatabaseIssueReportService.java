@@ -65,11 +65,11 @@ public class ReplayDatabaseIssueReportService {
                 long difference = number(snapshot, "differenceCount", input);
                 String type = normalized(input.issueType());
                 if (!type.isEmpty()) types.add(type);
-                if (difference > 0) {
+                if (difference > 0 && normalized(input.defectRepairDate()).isEmpty()) {
                     domain.issues = add(domain.issues, 1);
                     if (type.isEmpty()) domain.unprocessed = add(domain.unprocessed, 1);
                     else domain.types.merge(type, 1L, ReplayDatabaseIssueReportService::add);
-                    if (previousBatch != null && normalized(input.defectRepairDate()).isEmpty()) {
+                    if (previousBatch != null) {
                         unrepairedCandidates.put(input.id(), domain);
                     }
                 }
@@ -149,13 +149,13 @@ public class ReplayDatabaseIssueReportService {
                 "统计批次：" + (batch == null ? "暂无已导入批次" : batch) + "；空批次参数取业务日期最新的已导入批次。",
                 "汇总所选批次问题，不受列表分页、排序及其他列筛选影响。当前问题状态为不参与比对的记录排除在全部指标之外，历史批次使用相同规则。",
                 "指标使用该批次最后一次导入仍实际出现的原始快照；旧数据没有该批次导入历史时使用当前批次快照。",
-                "问题总数为差异笔数大于零的表级及字段级问题数量，包含目前已修复的问题；问题类型使用数据库当前实际值。",
-                "未处理表示当前问题类型为空；排查进度=(问题总数-未处理)/问题总数，合计按总问题数计算，空数据为0%。",
+                "问题总数为所选批次差异笔数大于零、且当前缺陷修复日期为空（NULL、空串或仅空白）的表级及字段级问题数量；已填写修复日期的不计入。问题类型使用数据库当前实际值，不因状态或类型名称额外排除日期为空的问题。",
+                "问题总数、未处理及各问题类型使用同一未修复问题范围，问题总数=未处理+各实际问题类型数量之和。未处理表示当前问题类型为空；排查进度=(问题总数-未处理)/问题总数，合计按总问题数计算，空数据为0%。",
                 "主键相同、字段不同取所选批次表明细保存的原始数量，每张参与表累计一次，再按领域汇总。字段级差异数量用于字段问题统计。",
                 "字段总数按每张表的登记字段分别计数，例如A表.a和B表.a共计2个字段。比对一致字段数量=字段总数-本批正差异字段数量，一个字段差异多笔仍只扣1个字段，表级问题不扣字段数。字段总数未知或表级原始明细不完整时，比对一致字段数量显示为—。",
                 previousBatch == null
                         ? "上一批遗留问题总数：无更早日期批次，遗留数为0。"
-                        : "上一日期批次：" + previousBatch + "；取最近一个更早业务日期最后导入的批次，导入时间相同时按批次号倒序选择。上一批遗留问题总数仅统计两批都实际有正差异、且当前缺陷修复日期为空的相同问题；所选批次没有出现的ID直接忽略，归所选批次领域。",
+                        : "上一日期批次：" + previousBatch + "；取最近一个更早业务日期最后导入的批次，导入时间相同时按批次号倒序选择。上一批遗留问题总数与问题总数采用相同未修复口径，仅统计两批都实际有正差异、且当前缺陷修复日期为空的相同问题；所选批次没有出现的ID直接忽略，归所选批次领域。",
                 registration == null
                         ? "字段总数取参与表当前唯一有效登记配置，不代表历史批次原始字段数；缺登记或多份有效登记时留空。"
                         : "登记历史版本为 " + registration.versionNo() + "。字段总数取本批次参与表在该版本中的字段数量，零字段计为0。",
