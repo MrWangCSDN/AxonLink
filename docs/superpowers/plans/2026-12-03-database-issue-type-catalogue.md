@@ -23,7 +23,7 @@
 - [x] 更新后端Types与必要现有合法fixture；按原API验证options、保存、历史及筛选。
 - [x] 前端TDD更新共享设计差异的选项过滤及合法fixture，跑专项/完整前端与独立构建。
 - [x] 提供V101及预检/备份/验证说明，在本机随机MySQL schema验证当前+历史刷数、幂等及失败保护。
-- [ ] 后端数据库问题整组回归、独立审查；按既有授权推送两个main并核对。
+- [x] 后端数据库问题整组回归、独立审查；按既有授权推送两个main并核对。
 - [x] 将迁移脚本与说明打成独立ZIP，核对内容与校验和，交付升级执行顺序。
 
 ## Verification focus
@@ -44,3 +44,4 @@
 - 最终V101 SHA256：`ecf71711ac6a397d97a5b7fcac47dfdf1cde10e53f7deb2187165e6e89014fbb`；本机结果 `/tmp/db-issue-types-v101-test.json`。报表口径前后问题数10→10，类型归并计数守恒。
 - 交付ZIP：`/Users/wangshanhe/.codex/visualizations/2026/11/26/01a2169f-b70f-70d1-a13f-9d9a23034f77/axon-db-issue-types-v101-20261203-7ojn5Y/axon-db-issue-types-v101-migration-20261203.zip`；SHA256 `a65ff2c6d85b1198271eca39fb5999d11ae7d902a65d5e3e33aeb24d17377675`。CRC、6项内嵌文件hash及02_migrate与仓库V101逐字节一致已核对。
 - README明确结果库、MySQL8.0+、存储过程权限及维护窗口；执行顺序为01预检→02迁移自动备份→03验证→发布配套前后端并恢复写入。未在现场结果库执行迁移。
+- 远程main经`git ls-remote`核对：后端实现`86a21947d4b95d723e710d25274d78283b30d389`，前端`92073ebab9dcb4af784a1e153950241be76cf95d`。重新fetch确认无远程新增后常规fast-forward推送，未force；前端原node_modules软链接保留未提交。
