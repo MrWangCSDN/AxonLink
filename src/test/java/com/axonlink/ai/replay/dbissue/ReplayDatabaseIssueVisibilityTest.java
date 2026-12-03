@@ -144,7 +144,10 @@ class ReplayDatabaseIssueVisibilityTest {
                 .andExpect(jsonPath("$.data.owners", containsInAnyOrder("当前负责人")))
                 .andExpect(jsonPath("$.data.batches", containsInAnyOrder("DB20261104-1", "DB20261105-1")))
                 .andExpect(jsonPath("$.data.issueStatuses", not(hasItem("不参与比对"))))
-                .andExpect(jsonPath("$.data.issueTypes", hasItem("不参与比对")));
+                .andExpect(jsonPath("$.data.issueTypes", hasItem("设计差异问题")))
+                .andExpect(jsonPath("$.data.issueTypes", not(hasItem("不参与比对"))))
+                .andExpect(jsonPath("$.data.issueTypes", not(hasItem("修改比对规则"))))
+                .andExpect(jsonPath("$.data.issueTypes", not(hasItem("合理差异"))));
     }
 
     @Test

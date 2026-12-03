@@ -474,7 +474,7 @@ class ReplayDatabaseIssueControllerTest {
         importBatch("DB20261012-01",3,0,0);
         registerTechnologyOwner("public","koba_off_sheet_acct","贷款组","E001");
         mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json")
-                .content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"不参与比对\"}"))
+                .content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"设计差异问题\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("待审核"))
             .andExpect(jsonPath("$.data.reviewStatusDisplay").value("待审核"))
             .andExpect(jsonPath("$.data.technologyOwnerUsername").value("editor"))
@@ -490,7 +490,7 @@ class ReplayDatabaseIssueControllerTest {
         mvc.perform(post("/api/ai/parallel-replay/database-issues/1/review").contentType("application/json").content("{\"version\":1,\"reason\":\"合理\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("已审核"))
             .andExpect(jsonPath("$.data.reviewStatusDisplay").value("已审核（已填写原因）"))
-            .andExpect(jsonPath("$.data.issueType").value("不参与比对"))
+            .andExpect(jsonPath("$.data.issueType").value("设计差异问题"))
             .andExpect(jsonPath("$.data.canReview").value(true)).andExpect(jsonPath("$.data.canEdit").value(true));
         when(resolver.resolve(any())).thenReturn(new UserPrincipalResolver.Resolved("LDAP","other",null));
         mvc.perform(get("/api/ai/parallel-replay/database-issues"))
@@ -525,7 +525,7 @@ class ReplayDatabaseIssueControllerTest {
         jdbc.update("UPDATE ccbs_ai_sys_user SET emp_no=NULL WHERE username='editor'");
         registerTechnologyOwner("public","koba_off_sheet_acct","贷款组","editor");
         importBatch("DB20261012-01",3,0,0);
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"不参与比对\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"设计差异问题\"}"))
             .andExpect(status().isOk());
         mvc.perform(post("/api/ai/parallel-replay/database-issues/1/review").contentType("application/json").content("{\"version\":1,\"reason\":\"理由\"}"))
             .andExpect(status().isOk());
@@ -538,7 +538,7 @@ class ReplayDatabaseIssueControllerTest {
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("已审核")).andExpect(jsonPath("$.data.reviewReason").value("理由"));
         mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":3,\"issueStatus\":\"打开\",\"issueType\":\"联机代码问题\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("")).andExpect(jsonPath("$.data.defectRepairDate").value(""));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":4,\"issueStatus\":\"无需处理\",\"issueType\":\"不参与比对\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":4,\"issueStatus\":\"无需处理\",\"issueType\":\"设计差异问题\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("待审核")).andExpect(jsonPath("$.data.reviewReason").value(""));
     }
     @Test void reviewFacetAndExportUseTheThreeDisplayStatusesWithoutChangingRawValues() throws Exception {

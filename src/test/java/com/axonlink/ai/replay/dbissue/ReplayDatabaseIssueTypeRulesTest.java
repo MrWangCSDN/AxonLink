@@ -66,7 +66,7 @@ class ReplayDatabaseIssueTypeRulesTest {
 
     @Test
     void exposesTypesAndEnforcesStatusSpecificChoices() {
-        assertEquals(List.of("不参与比对", "修改比对规则", "迁移数据问题", "联机代码问题", "设计差异问题", "合理差异",
+        assertEquals(List.of("迁移数据问题", "联机代码问题", "设计差异问题",
                 "前序交易问题", "基础参数问题", "批量执行问题", "外围问题", "其他问题", "批量代码问题", "比对主键问题"),
                 service.options(actor).get("issueTypes"));
         long id = ((Number) dao.findByIssueId("type-rule").get("id")).longValue();
@@ -92,31 +92,31 @@ class ReplayDatabaseIssueTypeRulesTest {
     }
 
     @Test
-    void savesReasonableDifferenceForAnOpenIssueWithoutEnteringReview() {
+    void savesDesignDifferenceForAnOpenIssueWithoutEnteringReview() {
         long id = ((Number) dao.findByIssueId("type-rule").get("id")).longValue();
 
         var updated = service.update(id,
-                Map.of("version", 0, "issueStatus", "打开", "issueType", "合理差异"), actor);
+                Map.of("version", 0, "issueStatus", "打开", "issueType", "设计差异问题"), actor);
 
         assertEquals("打开", updated.get("issueStatus"));
-        assertEquals("合理差异", updated.get("issueType"));
+        assertEquals("设计差异问题", updated.get("issueType"));
         assertEquals("", updated.get("reviewStatus"));
         assertEquals("", updated.get("reviewReason"));
         assertEquals("", updated.get("defectRepairDate"));
         assertEquals(false, updated.get("canReview"));
         assertEquals(true, updated.get("canEdit"));
-        assertEquals("合理差异", dao.find(id).get("issueType"));
+        assertEquals("设计差异问题", dao.find(id).get("issueType"));
         assertEquals("打开", dao.find(id).get("issueStatus"));
-        assertEquals("合理差异", ((Map<?, ?>) dao.history(id).get(0).get("after")).get("issueType"));
+        assertEquals("设计差异问题", ((Map<?, ?>) dao.history(id).get(0).get("after")).get("issueType"));
         assertEquals(1L, dao.list(Map.of("issueStatuses", List.of("打开"),
-                "issueTypes", List.of("合理差异"))).get("total"));
+                "issueTypes", List.of("设计差异问题"))).get("total"));
         assertThrows(IllegalArgumentException.class, () -> service.approve(id,
                 Map.of("version", updated.get("version"), "reason", "审核原因"), actor));
         assertEquals(1, dao.history(id).size());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"不参与比对", "设计差异问题", "合理差异"})
+    @ValueSource(strings = {"设计差异问题"})
     void savesNoActionTypeWithoutChangingTheSelectedType(String type) {
         long id = ((Number) dao.findByIssueId("type-rule").get("id")).longValue();
 
@@ -147,36 +147,21 @@ class ReplayDatabaseIssueTypeRulesTest {
 
     static Stream<Arguments> newActionableTypes() {
         return Stream.of("打开", "延后修复", "修复待验证").flatMap(status -> Stream.of(
-                "修改比对规则", "迁移数据问题", "联机代码问题", "设计差异问题", "前序交易问题", "基础参数问题",
+                "迁移数据问题", "联机代码问题", "设计差异问题", "前序交易问题", "基础参数问题",
                 "批量执行问题", "外围问题", "其他问题", "批量代码问题", "比对主键问题")
                 .map(type -> Arguments.of(status, type)));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"不参与比对"})
-    void rejectsNoActionOnlyTypesForAnOpenIssueWithoutChangingItsHistory(String type) {
-        var before = dao.findByIssueId("type-rule");
-        long id = ((Number) before.get("id")).longValue();
-
-        var failure = assertThrows(IllegalArgumentException.class, () -> service.update(id,
-                Map.of("version", 0, "issueStatus", "打开", "issueType", type), actor));
-
-        assertTrue(failure.getMessage().contains("合理差异"));
-        assertEquals(before.get("version"), dao.find(id).get("version"));
-        assertEquals("联机代码问题", dao.find(id).get("issueType"));
-        assertEquals(0, dao.history(id).size());
-    }
-
-    @ParameterizedTest
-    @ValueSource(strings = {"新建", "重新打开", "延后修复", "修复待验证", "分析中"})
-    void rejectsReasonableDifferenceForOtherActionableStatuses(String status) {
+    @MethodSource("retiredTypesAcrossEditableStatuses")
+    void rejectsAllThreeMergedTypesAcrossEveryEditableStatusWithoutChangingDataOrHistory(String status, String retiredType) {
         var before = dao.findByIssueId("type-rule");
         before.put("issueStatus", status);
         dao.update(before);
         long id = ((Number) before.get("id")).longValue();
 
         assertThrows(IllegalArgumentException.class, () -> service.update(id,
-                Map.of("version", before.get("version"), "issueType", "合理差异"), actor));
+                Map.of("version", before.get("version"), "issueType", retiredType), actor));
 
         assertEquals(before.get("version"), dao.find(id).get("version"));
         assertEquals(status, dao.find(id).get("issueStatus"));
@@ -184,18 +169,24 @@ class ReplayDatabaseIssueTypeRulesTest {
         assertEquals(0, dao.history(id).size());
     }
 
+    static Stream<Arguments> retiredTypesAcrossEditableStatuses() {
+        return Stream.of("新建", "打开", "无需处理", "重新打开", "延后修复", "修复待验证", "分析中")
+                .flatMap(status -> Stream.of("不参与比对", "修改比对规则", "合理差异")
+                        .map(type -> Arguments.of(status, type)));
+    }
+
     @ParameterizedTest
     @EmptySource
-    @ValueSource(strings = {"修改比对规则", "迁移数据问题", "联机代码问题", "前序交易问题", "基础参数问题", "其他问题",
+    @ValueSource(strings = {"迁移数据问题", "联机代码问题", "前序交易问题", "基础参数问题", "其他问题",
             "批量执行问题", "外围问题", "批量代码问题", "比对主键问题", "规则性差异问题", "规则性差异", "规则差异"})
-    void rejectsInvalidNoActionTypeWithTheThreeAllowedChoices(String type) {
+    void rejectsInvalidNoActionTypeWithOnlyDesignDifferenceAllowed(String type) {
         var before = dao.findByIssueId("type-rule");
         long id = ((Number) before.get("id")).longValue();
 
         var failure = assertThrows(IllegalArgumentException.class, () -> service.update(id,
                 Map.of("version", 0, "issueStatus", "无需处理", "issueType", type), actor));
 
-        assertEquals("无需处理的问题类型只能选择：不参与比对、设计差异问题、合理差异", failure.getMessage());
+        assertEquals("无需处理的问题类型只能选择：设计差异问题", failure.getMessage());
         assertEquals(before.get("version"), dao.find(id).get("version"));
         assertEquals("打开", dao.find(id).get("issueStatus"));
         assertEquals("联机代码问题", dao.find(id).get("issueType"));
@@ -218,7 +209,7 @@ class ReplayDatabaseIssueTypeRulesTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"新建", "重新打开"})
+    @ValueSource(strings = {"新建", "重新打开", "分析中"})
     void savesDesignDifferenceWhileKeepingAnExistingAutomaticStatus(String status) {
         var before = dao.findByIssueId("type-rule");
         before.put("issueStatus", status);
