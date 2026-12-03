@@ -265,7 +265,7 @@ class ReplayDatabaseIssueMailServiceTest {
         row.put("only528Count", 0L);
         row.put("onlyCcbsCount", 0L);
         row.put("issueStatus", "打开");
-        row.put("issueType", "修改代码");
+        row.put("issueType", "联机代码问题");
         row.put("cooperationPersonUsername", "helper");
         row.put("cooperationPersonName", "协同甲");
         row.put("cooperationPerson", "协同甲(helper)");

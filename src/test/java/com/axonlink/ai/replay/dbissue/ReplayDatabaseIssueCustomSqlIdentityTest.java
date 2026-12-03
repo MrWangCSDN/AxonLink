@@ -386,7 +386,7 @@ class ReplayDatabaseIssueCustomSqlIdentityTest {
         row.put("differenceCount", 1L);
         row.put("batchNo", batch);
         row.put("issueStatus", "无需处理");
-        row.put("issueType", "数据问题");
+        row.put("issueType", "迁移数据问题");
         row.put("reviewStatus", "待审核");
         row.put("firstOccurredDate", "2026-11-10");
         dao.insert(row);

@@ -134,7 +134,7 @@ class ReplayDatabaseIssueTest {
     @Test void supplementalReviewReasonPreservesFirstApprovalDate() {
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
         var row=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)row.get("id")).longValue();
-        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","无需处理","issueType","规则性差异"),actor);
+        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","无需处理","issueType","设计差异问题"),actor);
         registerTechnologyOwner();
         row=service.approve(id,Map.of("version",row.get("version"),"reason","已核实"),actor);
         var tomorrow=new ReplayDatabaseIssueService(parser,dao,users,Clock.fixed(Instant.parse("2026-10-13T02:00:00Z"),ZoneId.of("Asia/Shanghai")));
@@ -142,7 +142,7 @@ class ReplayDatabaseIssueTest {
         assertEquals("2026-10-12",row.get("defectRepairDate"));
         assertEquals("补充说明",row.get("reviewReason"));
         assertEquals(1L,dao.list(Map.of("defectRepairDates",List.of("2026-10-12"))).get("total"));
-        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","打开","issueType","修改代码"),actor);
+        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","打开","issueType","联机代码问题"),actor);
         assertEquals("",row.get("defectRepairDate"));
         assertEquals("",row.get("reviewStatus"));
     }
@@ -200,7 +200,7 @@ class ReplayDatabaseIssueTest {
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
         var row=dao.findByIssueId("koba_off_sheet_acct");
         long id=((Number)row.get("id")).longValue();
-        service.update(id,Map.of("version",row.get("version"),"issueStatus","修复待验证","issueType","修改代码"),actor);
+        service.update(id,Map.of("version",row.get("version"),"issueStatus","修复待验证","issueType","联机代码问题"),actor);
 
         var laterSystemService=new ReplayDatabaseIssueService(parser,dao,users,
                 Clock.fixed(Instant.parse("2026-10-15T02:00:00Z"),ZoneId.of("Asia/Shanghai")));
@@ -219,12 +219,12 @@ class ReplayDatabaseIssueTest {
     @Test void disappearsAsFixedAndReappearsAsNewWithClearedHumanContent() {
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
         var row=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)row.get("id")).longValue();
-        service.update(id,Map.of("version",row.get("version"),"issueStatus","打开","issueType","修改代码","remark","保留"),actor);
+        service.update(id,Map.of("version",row.get("version"),"issueStatus","打开","issueType","联机代码问题","remark","保留"),actor);
         service.importFile(file(true,"DB20261013-01",0,0,0),null,actor);
         var fixed=dao.findByIssueId("koba_off_sheet_acct");
         assertEquals("已修复",fixed.get("issueStatus"));assertEquals("2026-10-13",fixed.get("defectRepairDate"));
         assertEquals(1L,dao.list(Map.of("defectRepairDates",List.of("2026-10-13"))).get("total"));
-        assertThrows(IllegalArgumentException.class,()->service.update(id,Map.of("version",fixed.get("version"),"issueType","修改代码"),actor));
+        assertThrows(IllegalArgumentException.class,()->service.update(id,Map.of("version",fixed.get("version"),"issueType","联机代码问题"),actor));
         service.importFile(file(true,"DB20261014-01",1,0,0),null,actor);
         var after=dao.findByIssueId("koba_off_sheet_acct");
         assertEquals("新建",after.get("issueStatus"));assertEquals("",after.get("remark"));
@@ -239,8 +239,8 @@ class ReplayDatabaseIssueTest {
     @Test void rejectsStaleVersionAndEarlierBatchWithoutChangingCurrentOrHistory() {
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
         var row=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)row.get("id")).longValue();
-        service.update(id,Map.of("version",row.get("version"),"issueType","修改代码"),actor);
-        assertThrows(ReplayDatabaseIssueConflictException.class,()->service.update(id,Map.of("version",row.get("version"),"issueType","参数问题"),actor));
+        service.update(id,Map.of("version",row.get("version"),"issueType","联机代码问题"),actor);
+        assertThrows(ReplayDatabaseIssueConflictException.class,()->service.update(id,Map.of("version",row.get("version"),"issueType","基础参数问题"),actor));
         assertThrows(IllegalArgumentException.class,()->service.importFile(file(true,"DB20261011-01",0,0,0),null,actor));
         assertEquals(3L,dao.findByIssueId("koba_off_sheet_acct").get("differenceCount"));
         assertEquals(2,jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history",Integer.class));
@@ -282,7 +282,7 @@ class ReplayDatabaseIssueTest {
     @Test void noActionReviewRequiresPermissionAndPreservesApprovalOnLaterImports() {
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
         var row=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)row.get("id")).longValue();
-        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","无需处理","issueType","规则性差异"),actor);
+        row=service.update(id,Map.of("version",row.get("version"),"issueStatus","无需处理","issueType","设计差异问题"),actor);
         var version=row.get("version");
         assertThrows(SecurityException.class,()->service.approve(id,Map.of("version",version,"reason","核实"),actor));
         registerTechnologyOwner();
@@ -300,7 +300,7 @@ class ReplayDatabaseIssueTest {
         assertEquals("新建",row.get("issueStatus"));
         assertEquals("",row.get("reviewStatus"));
         assertEquals("",row.get("reviewReason"));
-        service.update(id,Map.of("version",row.get("version"),"issueStatus","修复待验证","issueType","修改代码"),actor);
+        service.update(id,Map.of("version",row.get("version"),"issueStatus","修复待验证","issueType","联机代码问题"),actor);
         assertEquals(0L,dao.list(Map.of("defectRepairDates",List.of("2026-10-12"))).get("total"));
         service.importFile(file(true,"DB20261016-01",1,0,0),null,actor);
         assertEquals("重新打开",dao.find(id).get("issueStatus"));
@@ -316,13 +316,13 @@ class ReplayDatabaseIssueTest {
     @Test void changingAndClearingCollaboratorKeepsDisplayProjectionInSyncWithSelectedUser(){
         jdbc.update("INSERT INTO ccbs_ai_sys_user(username,real_name,emp_no,status) VALUES ('other','协同人','E002',1)");
         service.importFile(file(true,"DB20261012-01",3,0,0),null,actor);
-        var row=service.update(1,Map.of("version",0,"issueType","修改代码","cooperationPersonUsername","editor"),actor);
+        var row=service.update(1,Map.of("version",0,"issueType","联机代码问题","cooperationPersonUsername","editor"),actor);
         assertEquals(1L,dao.list(Map.of("cooperationPersons",List.of("编辑人(editor)"))).get("total"));
-        row=service.update(1,Map.of("version",row.get("version"),"issueType","修改代码","cooperationPersonUsername","other"),actor);
+        row=service.update(1,Map.of("version",row.get("version"),"issueType","联机代码问题","cooperationPersonUsername","other"),actor);
         assertEquals("other",dao.find(1).get("cooperationPersonUsername"));assertEquals("协同人",dao.find(1).get("cooperationPersonName"));
         assertEquals(0L,dao.list(Map.of("cooperationPersons",List.of("编辑人(editor)"))).get("total"));
         assertEquals(1L,dao.list(Map.of("cooperationPersons",List.of("协同人(other)"))).get("total"));
-        service.update(1,Map.of("version",row.get("version"),"issueType","修改代码","cooperationPersonUsername",""),actor);
+        service.update(1,Map.of("version",row.get("version"),"issueType","联机代码问题","cooperationPersonUsername",""),actor);
         assertEquals("",dao.find(1).get("cooperationPersonUsername"));assertEquals("",dao.find(1).get("cooperationPersonName"));
         assertEquals(0L,dao.list(Map.of("cooperationPersons",List.of("协同人(other)"))).get("total"));
         assertEquals(1L,dao.list(Map.of("cooperationPersons",List.of(""))).get("total"));
@@ -357,7 +357,7 @@ class ReplayDatabaseIssueTest {
         var stored=dao.findByIssueId("koba_off_sheet_acct");
         long id=((Number)stored.get("id")).longValue();
         stored.put("issueStatus","无需处理");
-        stored.put("issueType","规则性差异");
+        stored.put("issueType","设计差异问题");
         stored.put("reviewStatus","待审核");
         stored.put("technologyOwnerDisplay","过期快照");
         stored.put("technologyOwner","过期快照");
@@ -405,7 +405,7 @@ class ReplayDatabaseIssueTest {
         jdbc.update("INSERT INTO dii_replay_database_table_person(table_name,domain_name,technology_owner_display,technology_owner_usernames,technology_owner_emp_nos,imported_at) VALUES ('koba_off_sheet_acct','贷款组',?,'editor、owner2、disabled','E001、11077712、D001',CURRENT_TIMESTAMP)",display);
         service.importFile(file(true,"DB20261012-01",1,0,0),null,actor);
         var stored=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)stored.get("id")).longValue();
-        var pending=service.update(id,Map.of("version",stored.get("version"),"issueStatus","无需处理","issueType","规则性差异"),actor);
+        var pending=service.update(id,Map.of("version",stored.get("version"),"issueStatus","无需处理","issueType","设计差异问题"),actor);
         assertEquals(display,pending.get("technologyOwnerDisplay"));assertEquals(true,pending.get("canReview"));
         var second=new ReplayIssueOperator("owner2","负责人乙");
         var approved=service.approve(id,Map.of("version",pending.get("version"),"reason","确认合理"),second);
@@ -419,7 +419,7 @@ class ReplayDatabaseIssueTest {
         jdbc.update("INSERT INTO dii_replay_database_table_person(table_name,domain_name,technology_owner_display,technology_owner_emp_nos,imported_at) VALUES ('koba_off_sheet_acct','贷款组','编辑人(editor)、负责人乙(owner2)、未知人(unknown)','E001、11077712、UNKNOWN',CURRENT_TIMESTAMP)");
         service.importFile(file(true,"DB20261012-01",1,0,0),null,actor);
         var stored=dao.findByIssueId("koba_off_sheet_acct");long id=((Number)stored.get("id")).longValue();
-        var pending=service.update(id,Map.of("version",stored.get("version"),"issueStatus","无需处理","issueType","规则性差异"),actor);
+        var pending=service.update(id,Map.of("version",stored.get("version"),"issueStatus","无需处理","issueType","设计差异问题"),actor);
         assertEquals("编辑人(editor)、负责人乙(owner2)、未知人(unknown)",pending.get("technologyOwnerDisplay"));
         assertEquals(true,pending.get("canReview"));
         assertThrows(SecurityException.class,()->service.approve(id,Map.of("version",pending.get("version"),"reason","未知人"),new ReplayIssueOperator("unknown","未知人")));

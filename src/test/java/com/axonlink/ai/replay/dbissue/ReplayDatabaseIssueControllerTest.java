@@ -86,7 +86,7 @@ class ReplayDatabaseIssueControllerTest {
             .andExpect(jsonPath("$.data.items[0].only528Count").value(1));
         mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueStatus\":\"打开\",\"issueType\":\"其他问题\",\"remark\":\"处理\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.issueLevel").value("表级")).andExpect(jsonPath("$.data.issueType").value("其他问题"));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueType\":\"修改代码\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueType\":\"联机代码问题\"}"))
             .andExpect(status().isConflict());
         mvc.perform(get("/api/ai/parallel-replay/database-issues/1/tracking"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].batchNo").value("DB20261012-01")).andExpect(jsonPath("$.data[0].events.length()").value(2));
@@ -142,7 +142,7 @@ class ReplayDatabaseIssueControllerTest {
         mvc.perform(get("/api/ai/parallel-replay/database-issues")
                 .param("issueIds","extra_table-ccbs").param("tableNames","extra_table").param("tableComments","账户,明细")
                 .param("owners","张三,李四").param("differenceCounts","8").param("batchNos","DB20261012-01")
-                .param("issueStatuses","新建").param("issueTypes","修改代码").param("domains","存款组").param("issueLevels","仅ccbs").param("fieldNames",""))
+                .param("issueStatuses","新建").param("issueTypes","联机代码问题").param("domains","存款组").param("issueLevels","仅ccbs").param("fieldNames",""))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(1))
             .andExpect(jsonPath("$.data.items[0].issueId").value("extra_table-ccbs"));
         mvc.perform(get("/api/ai/parallel-replay/database-issues").param("owners","张三","李四"))
@@ -495,7 +495,7 @@ class ReplayDatabaseIssueControllerTest {
         when(resolver.resolve(any())).thenReturn(new UserPrincipalResolver.Resolved("LDAP","other",null));
         mvc.perform(get("/api/ai/parallel-replay/database-issues"))
             .andExpect(jsonPath("$.data.items[0].canReview").value(false)).andExpect(jsonPath("$.data.items[0].canEdit").value(false));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":2,\"issueType\":\"规则性差异\",\"canEdit\":true}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":2,\"issueType\":\"设计差异问题\",\"canEdit\":true}"))
             .andExpect(status().isForbidden());
     }
     @Test void technologyOwnerIdentityNeverComesFromDomainReviserNameOrAmbiguousRegistration() throws Exception {
@@ -534,9 +534,9 @@ class ReplayDatabaseIssueControllerTest {
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(2));
         assertEquals(approved.get("reviewedAt"),dao.find(1).get("reviewedAt"));assertEquals(approved.get("defectRepairDate"),dao.find(1).get("defectRepairDate"));
         assertEquals(history,dao.history(1).size());assertEquals("审核通过",dao.history(1).get(0).get("operationType"));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":2,\"issueStatus\":\"无需处理\",\"issueType\":\"规则性差异\",\"remark\":\"修改备注\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":2,\"issueStatus\":\"无需处理\",\"issueType\":\"设计差异问题\",\"remark\":\"修改备注\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("已审核")).andExpect(jsonPath("$.data.reviewReason").value("理由"));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":3,\"issueStatus\":\"打开\",\"issueType\":\"修改代码\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":3,\"issueStatus\":\"打开\",\"issueType\":\"联机代码问题\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("")).andExpect(jsonPath("$.data.defectRepairDate").value(""));
         mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":4,\"issueStatus\":\"无需处理\",\"issueType\":\"不参与比对\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.reviewStatus").value("待审核")).andExpect(jsonPath("$.data.reviewReason").value(""));
@@ -710,7 +710,7 @@ class ReplayDatabaseIssueControllerTest {
         com.axonlink.ai.replay.ReplayDatabaseTablePersonTestFixtures.sync(jdbc, "koba_off_sheet_acct");
         mvc.perform(get("/api/ai/parallel-replay/database-issues").param("domains","最新领域").param("owners","登记修订人(R002)"))
             .andExpect(jsonPath("$.data.total").value(2)).andExpect(jsonPath("$.data.items[0].owner").value("登记修订人(R002)"));
-        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"规则性差异\"}"))
+        mvc.perform(patch("/api/ai/parallel-replay/database-issues/1").contentType("application/json").content("{\"version\":0,\"issueStatus\":\"无需处理\",\"issueType\":\"设计差异问题\"}"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.data.domain").value("最新领域")).andExpect(jsonPath("$.data.owner").value("登记修订人(R002)"))
             .andExpect(jsonPath("$.data.canReview").value(true));
         mvc.perform(post("/api/ai/parallel-replay/database-issues/1/review").contentType("application/json").content("{\"version\":1,\"reason\":\"已核实\"}"))
@@ -767,7 +767,7 @@ class ReplayDatabaseIssueControllerTest {
         insertStoredIssue("koba_off_sheet_acct-dtl_sn","koba_off_sheet_acct","字段级","dtl_sn",2L);
         var row=new LinkedHashMap<String,Object>(dao.findByIssueId("koba_off_sheet_acct-ccbs"));
         row.put("issueId","extra_table-ccbs");row.put("tableName","extra_table");row.put("tableComment","账户,明细");
-        row.put("domain","存款组");row.put("owner","张三,李四");row.put("differenceCount",8L);row.put("issueType","修改代码");dao.insert(row);
+        row.put("domain","存款组");row.put("owner","张三,李四");row.put("differenceCount",8L);row.put("issueType","联机代码问题");dao.insert(row);
     }
     private void insertStoredIssue(String issueId,String table,String level,String field,long count) {
         var row=new LinkedHashMap<String,Object>();

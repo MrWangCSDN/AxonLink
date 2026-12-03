@@ -192,7 +192,7 @@ class ReplayDatabaseIssueVisibilityTest {
         var original = dao.findByIssueId("retained_table");
         long id = ((Number) original.get("id")).longValue();
         service.update(id, Map.of("version", original.get("version"), "issueStatus", "打开",
-                "issueType", "修改代码", "remark", "保留历史备注"), ACTOR);
+                "issueType", "联机代码问题", "remark", "保留历史备注"), ACTOR);
         service.importFile(file("DB20261102-1", "other_table"), null, ACTOR);
         var hidden = dao.find(id);
         assertEquals("不参与比对", hidden.get("issueStatus"));
@@ -219,9 +219,9 @@ class ReplayDatabaseIssueVisibilityTest {
     }
 
     private void seedVisibilityRows() {
-        var active = insert("active_table", "新建", "修改代码", 2, "DB20261104-1", "当前领域", "当前负责人");
+        var active = insert("active_table", "新建", "联机代码问题", 2, "DB20261104-1", "当前领域", "当前负责人");
         insert("type_only_table", "无需处理", "不参与比对", 8, "DB20261105-1", "当前领域", "当前负责人");
-        var hidden = insert("hidden_table", "不参与比对", "修改代码", 0, "DB20261106-1", "隐藏领域", "隐藏负责人");
+        var hidden = insert("hidden_table", "不参与比对", "联机代码问题", 0, "DB20261106-1", "隐藏领域", "隐藏负责人");
         dao.history(null, active, active, "DB20261102-1", "导入新增", "2026-11-02 10:00:00", "editor", "编辑人", true);
         dao.history(null, hidden, hidden, "DB20261101-1", "导入新增", "2026-11-01 10:00:00", "editor", "编辑人", true);
     }
