@@ -22,12 +22,17 @@ import com.alibaba.druid.sql.ast.expr.SQLNotExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
 import com.alibaba.druid.sql.ast.expr.SQLVariantRefExpr;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
+import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
+import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource.JoinType;
+import com.alibaba.druid.sql.ast.statement.SQLTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLSelect;
 import com.alibaba.druid.sql.ast.statement.SQLSelectItem;
 import com.alibaba.druid.sql.ast.statement.SQLSelectQueryBlock;
 import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
 import com.alibaba.druid.sql.dialect.postgresql.ast.stmt.PGSelectQueryBlock;
 import com.alibaba.druid.sql.dialect.postgresql.visitor.PGASTVisitorAdapter;
+import com.alibaba.druid.sql.parser.SQLParserUtils;
+import com.alibaba.druid.sql.parser.Token;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
@@ -67,6 +72,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     private static final int METADATA_TIMEOUT_SECONDS = 5;
     private static final Pattern IDENTIFIER = Pattern.compile("[a-z_][a-z0-9_$]*");
     private static final Pattern SCHEMA = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Set<JoinType> JOIN_TYPES = Set.of(JoinType.JOIN, JoinType.INNER_JOIN,
+            JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN, JoinType.FULL_OUTER_JOIN,
+            JoinType.CROSS_JOIN, JoinType.COMMA, JoinType.NATURAL_JOIN, JoinType.NATURAL_INNER_JOIN,
+            JoinType.NATURAL_LEFT_JOIN, JoinType.NATURAL_RIGHT_JOIN);
     private static final Set<String> FUNCTIONS = Set.of(
             "SUM", "COUNT", "AVG", "MIN", "MAX", "COALESCE", "NULLIF", "NVL", "CAST", "ROUND", "ABS",
             "TRUNC", "CEIL", "CEILING", "FLOOR", "CONCAT", "SUBSTR", "SUBSTRING", "TRIM", "LTRIM",
@@ -122,18 +131,23 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 String tableComment = sourceTableComment(connection, schema, table);
                 if (table.equals(parsed.sourceTableName())) comment = tableComment;
             }
-            ReplayBaseMetadataSnapshot source = metadataService.inspectTables(connection, schema,
-                    List.of(parsed.sourceTableName()), METADATA_TIMEOUT_SECONDS).get(parsed.sourceTableName());
+            var outerNames = parsed.outerTables().stream().map(TableBinding::tableName).distinct().toList();
+            var outerMetadata = metadataService.inspectTables(connection, schema, outerNames, METADATA_TIMEOUT_SECONDS);
+            ReplayBaseMetadataSnapshot source = outerMetadata.get(parsed.sourceTableName());
             if (source == null || !source.tableExists() || source.keyOptions().isEmpty()) {
                 throw new IllegalArgumentException("来源表缺少有效主键或唯一索引：" + parsed.sourceTableName());
             }
             List<ReplayDbCompareSqlColumn> columns = resultColumns(connection, parsed.sql());
-            var projections = directProjectionKeys ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
-                    ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed.query(), source), source.keyOptions()) : null;
+            var projections = directProjectionKeys || parsed.containsJoin() ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
+                    ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed, outerMetadata), source.keyOptions()) : null;
             var availableKeys = projections == null
                     ? ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions())
                     : projections.availableKeys(columns);
             if (availableKeys.isEmpty()) {
+                if (parsed.containsJoin()) {
+                    throw new IllegalArgumentException("结果字段未直接包含外层 FROM 首表 " + source.tableName()
+                            + " 的完整主键或唯一索引，请用首表名或别名明确选择整组键列后重新解析");
+                }
                 throw new IllegalArgumentException("SQL 结果字段未包含来源表任何一组完整主键或唯一索引，请修改 SQL 后重新解析");
             }
             var analysis = new ReplayDbCompareSqlAnalysis(parsed.sql(), schema, parsed.sourceTableName(), comment,
@@ -301,6 +315,11 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             orderBy.addItem(new SQLIdentifierExpr("\"" + label.replace("\"", "\"\"") + "\""));
         }
         // Legacy execution ordered the projected result by keys, independently of the query's own ORDER BY.
+        if (parsed.containsJoin()) {
+            String ordered = joinedSqlText(parsed.sql(), true) + "\n" + SQLUtils.toSQLString(orderBy, DbType.postgresql)
+                    + "\n" + SQLUtils.toSQLString(limit, DbType.postgresql);
+            return new ReplayDbCompareCustomSqlDraft(parseSql(ordered).sql(), parsed.sourceTableName());
+        }
         parsed.select().setOrderBy(null);
         parsed.query().setOrderBy(orderBy);
         parsed.query().setLimit(limit);
@@ -314,7 +333,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         try {
             statements = SQLUtils.parseStatements(sql.trim(), DbType.postgresql);
         } catch (RuntimeException exception) {
-            throw new IllegalArgumentException("SQL 语法无法解析，请使用单表 SELECT 查询");
+            throw new IllegalArgumentException("SQL 语法无法解析，请检查 SELECT 查询");
         }
         if (statements.size() != 1 || !(statements.get(0) instanceof SQLSelectStatement statement)) {
             throw new IllegalArgumentException("仅支持一条 SELECT 查询");
@@ -323,12 +342,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         if (select.getWithSubQuery() != null || !(select.getQuery() instanceof SQLSelectQueryBlock query)) {
             throw new IllegalArgumentException("暂不支持 WITH、UNION 或子查询");
         }
-        String tableName = sourceTableName(query);
         validateClauses(select, query, true);
         Set<SQLSelect> allowedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<String> filterTables = new LinkedHashSet<>();
+        collectWhereExists(query.getWhere(), allowedSubqueries, filterTables);
+        boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
+                .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
+        List<TableBinding> outerTables = tableBindings(query, containsJoin);
         Set<String> referencedTables = new LinkedHashSet<>();
-        referencedTables.add(tableName);
-        collectWhereExists(query.getWhere(), allowedSubqueries, referencedTables);
+        outerTables.forEach(table -> referencedTables.add(table.tableName()));
+        referencedTables.addAll(filterTables);
         statement.accept(new PGASTVisitorAdapter() {
             @Override
             public void preVisit(SQLObject object) {
@@ -365,16 +388,65 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             }
         }
         statement.setAfterSemi(false);
-        String normalized = SQLUtils.toSQLString(statement, DbType.postgresql).trim();
+        String normalized = containsJoin ? joinedSqlText(sql, false) : SQLUtils.toSQLString(statement, DbType.postgresql).trim();
         requireSqlSize(normalized);
-        return new ParsedSql(normalized, tableName, query, referencedTables, select);
+        return new ParsedSql(normalized, outerTables, query, referencedTables, select, containsJoin);
     }
 
-    private static String sourceTableName(SQLSelectQueryBlock query) {
-        if (!(query.getFrom() instanceof SQLExprTableSource source)
+    // Druid can drop parentheses from "a CROSS JOIN (b RIGHT JOIN c ...)" and change the result rows.
+    // Keep validated JOIN text intact, stripping statement terminators using SQL tokens, never string splitting.
+    private static String joinedSqlText(String sql, boolean removeOuterOrderBy) {
+        var lexer = SQLParserUtils.createLexer(sql, DbType.postgresql);
+        int start = 0;
+        int end = -1;
+        int depth = 0;
+        for (lexer.nextToken(); lexer.token() != Token.EOF; lexer.nextToken()) {
+            Token token = lexer.token();
+            if (token == Token.ERROR) throw new IllegalArgumentException("无法识别关联查询中的 SQL 标记");
+            if (token == Token.SEMI) {
+                if (end >= 0) break;
+                start = lexer.pos();
+                continue;
+            }
+            if (removeOuterOrderBy && depth == 0 && token == Token.ORDER) break;
+            if (token == Token.LPAREN) depth++;
+            if (token == Token.RPAREN) depth--;
+            end = lexer.pos();
+        }
+        if (end <= start) throw new IllegalArgumentException("未找到有效的关联查询");
+        return sql.substring(start, end).trim();
+    }
+
+    private static List<TableBinding> tableBindings(SQLSelectQueryBlock query, boolean traceResultKeys) {
+        List<TableBinding> bindings = new ArrayList<>();
+        collectTables(query.getFrom(), traceResultKeys, bindings);
+        return bindings;
+    }
+
+    private static void collectTables(SQLTableSource from, boolean traceResultKeys, List<TableBinding> bindings) {
+        if (from instanceof SQLJoinTableSource join) {
+            if (!JOIN_TYPES.contains(join.getJoinType()) || join.isAsof() || join.isGlobal()) {
+                throw new IllegalArgumentException("请使用标准 JOIN 或逗号关联基础表");
+            }
+            // Druid 1.2.24 reads the keyword in "a NATURAL LEFT JOIN b" as the alias of a.
+            if (join.getCondition() == null && join.getUsing().isEmpty()
+                    && join.getJoinType() != JoinType.COMMA && join.getJoinType() != JoinType.CROSS_JOIN
+                    && "natural".equalsIgnoreCase(join.getLeft().getAlias())) {
+                join.getLeft().setAlias(null);
+                join.setNatural(true);
+            }
+            if (traceResultKeys && join.getAlias() != null) {
+                throw new IllegalArgumentException("请分别给外层 JOIN 的基础表设置别名，以便识别登记表的结果键");
+            }
+            collectTables(join.getLeft(), traceResultKeys, bindings);
+            collectTables(join.getRight(), traceResultKeys, bindings);
+            return;
+        }
+        if (!(from instanceof SQLExprTableSource source)
                 || !(source.getExpr() instanceof SQLIdentifierExpr identifier)
-                || source.getSampling() != null || source.getPartitionSize() != 0) {
-            throw new IllegalArgumentException("FROM 必须是不带 Schema 的单个基础表，暂不支持 JOIN 或 FROM 子查询");
+                || source.getSampling() != null || source.getPartitionSize() != 0
+                || traceResultKeys && source.getColumnsDirect() != null && !source.getColumnsDirect().isEmpty()) {
+            throw new IllegalArgumentException("FROM 和 JOIN 须使用不带 Schema 的基础表，结果列别名请写在 SELECT 中");
         }
         String name = SQLUtils.normalize(identifier.getName());
         String table = name.toLowerCase(Locale.ROOT);
@@ -382,7 +454,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 || identifier.getName().startsWith("\"") && !name.equals(table)) {
             throw new IllegalArgumentException("来源表必须使用普通小写表名");
         }
-        return table;
+        String qualifier = source.getAlias() == null ? table : ReplayDatabaseComparisonCustomSqlKeys.sqlIdentifier(source.getAlias());
+        bindings.add(new TableBinding(table, qualifier));
     }
 
     /** Only boolean WHERE leaves grant permission; structurally equal subqueries elsewhere must remain rejected. */
@@ -391,7 +464,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             SQLSelect nested = exists.getSubQuery();
             if (nested == null || nested.getWithSubQuery() != null
                     || !(nested.getQuery() instanceof SQLSelectQueryBlock query)) {
-                throw new IllegalArgumentException("EXISTS 内层仅支持单个基础表 SELECT 查询");
+                throw new IllegalArgumentException("EXISTS 内层仅支持基础表 SELECT 关联查询");
             }
             validateClauses(nested, query, false);
             if (query.getDistionOption() != 0 || query.getGroupBy() != null
@@ -416,7 +489,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     }
                 }
             });
-            tables.add(sourceTableName(query));
+            tableBindings(query, false).forEach(table -> tables.add(table.tableName()));
             allowed.add(nested);
             // Do not grant permissions inside this subquery: deeper SELECT nodes fail the whole-tree validation.
         } else if (expression instanceof SQLBinaryOpExpr binary && booleanConnector(binary.getOperator())) {
@@ -542,9 +615,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
-    record ParsedSql(String sql, String sourceTableName, SQLSelectQueryBlock query, Set<String> referencedTableNames,
-                     SQLSelect select) {
+    record TableBinding(String tableName, String qualifier) {}
+
+    record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
+                     SQLSelect select, boolean containsJoin) {
+        String sourceTableName() {
+            return outerTables.get(0).tableName();
+        }
+
         ParsedSql {
+            outerTables = List.copyOf(outerTables);
             referencedTableNames = Collections.unmodifiableSet(new LinkedHashSet<>(referencedTableNames));
         }
     }

@@ -206,7 +206,7 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             "select aux.* from aux", "select * except (id) from aux", "select * replace (1 as id) from aux",
             "select 1 as constant from aux", "select distinct 1 from aux",
             "select 1 from public.aux", "select 1 from (select 1 from aux) x",
-            "select 1 from aux x join other_aux y on x.id=y.id",
+            "select 1 from aux x join outside_schema.other_aux y on x.id=y.id",
             "select 1 from aux where exists (select 1 from other_aux)",
             "select 1 from aux where id in (select id from other_aux)",
             "select 1 from aux group by id", "select 1 from aux having count(*)>0", "select 1 from aux order by id",
@@ -234,7 +234,7 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             "select id from acct_master where exists (select 1 from aux) and id in (select 1 from aux)",
             "select id from acct_master group by id having exists (select 1 from aux)",
             "select id from acct_master order by exists (select 1 from aux)",
-            "select a.id from acct_master a join other_table b on a.id=b.id",
+            "select a.id from acct_master a join outside_schema.other_table b on a.id=b.id",
             "select id from (select id from acct_master) a",
             "select (select id from other_table) as id from acct_master",
             "select id from acct_master where id in (select id from other_table)",
@@ -591,6 +591,106 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                 .hasMessageContaining("两侧").hasMessageContaining("主键");
         assertThatThrownBy(() -> analyzer.prepare(source, " ", List.of("tenant_id"), List.of("tenant_id"), null))
                 .hasMessageContaining("目标").hasMessageContaining("空");
+    }
+
+    private void joinedMetadata(String detailKeyName, String detailKeyType) throws SQLException {
+        var first = new ReplayBaseMetadataSnapshot(true, "acct_master", null, List.of(
+                new ReplayBaseColumnOption("tenant_id", null, "integer", 1, true, 1),
+                new ReplayBaseColumnOption("amount", null, "integer", 2, false, null)),
+                List.of(new ReplayBaseKeyOption("acct_pk", "PRIMARY_KEY", List.of("tenant_id"))));
+        var other = new ReplayBaseMetadataSnapshot(true, "details", null,
+                List.of(new ReplayBaseColumnOption(detailKeyName, null, detailKeyType, 1, false, null),
+                        new ReplayBaseColumnOption("account_id", null, "integer", 2, false, null)));
+        var extra = new ReplayBaseMetadataSnapshot(true, "extra", null,
+                List.of(new ReplayBaseColumnOption("tenant_id", null, "integer", 1, false, null)));
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), anyCollection(), eq(5)))
+                .thenReturn(Map.of("acct_master", first, "details", other, "extra", extra));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"exists", "not exists"})
+    void requiresDirectOuterKeyProjectionWhenOnlyTheExistencePredicateJoinsTables(String predicate) throws Exception {
+        String tail = " from acct_master a where " + predicate
+                + " (select 1 from details d join extra e on e.item_id=d.item_id where d.account_id=a.tenant_id)";
+        columns("tenant_id");
+        assertThatThrownBy(() -> analyzer.analyze("select a.amount as tenant_id" + tail))
+                .hasMessageContaining("首表").hasMessageContaining("acct_master");
+        columns("result_id");
+        assertThat(analyzer.prepare("select a.tenant_id as result_id" + tail, List.of("result_id"),
+                List.of("result_id"), null).comparisonKey().columnNames()).containsExactly("result_id");
+    }
+
+    @Test
+    void usesOnlyTheFirstOuterOccurrenceForJoinedKeysIncludingSelfJoins() throws Exception {
+        columns("compare_id", "parent_value");
+        var sql = "select a.tenant_id as compare_id, p.amount as parent_value "
+                + "from acct_master a join acct_master p on p.item_id=a.item_id";
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("compare_id");
+        assertThat(analyzer.prepare(sql, sql, List.of("compare_id", "parent_value"), List.of("compare_id"), null)
+                .comparisonKey().columnNames()).containsExactly("compare_id");
+
+        for (String other : List.of("p.tenant_id", "p.item_id", "a.amount + 1")) {
+            String wrong = "select " + other + " as compare_id, a.amount as parent_value "
+                    + "from acct_master a join acct_master p on p.item_id=a.item_id";
+            assertThatThrownBy(() -> analyzer.analyze(wrong)).hasMessageContaining("首表");
+            assertThatThrownBy(() -> analyzer.analyzePair(sql, wrong)).hasMessageContaining("目标库");
+        }
+    }
+
+    @Test
+    void disallowsAJoinedTablesColumnMasqueradingAsTheFirstTablesKey() throws Exception {
+        joinedMetadata("detail_id", "integer");
+        columns("tenant_id");
+        String from = " from acct_master a join details d on a.tenant_id=d.account_id";
+        for (String projection : List.of("d.detail_id as tenant_id", "detail_id as tenant_id", "a.amount as tenant_id")) {
+            String sql = "select " + projection + from;
+            assertThatThrownBy(() -> analyzer.prepare(sql, List.of("tenant_id"), List.of("tenant_id"), null))
+                    .hasMessageContaining("首表");
+        }
+        columns("tenant_id", "amount");
+        assertThat(analyzer.analyze("select a.*" + from).candidateKeyColumns()).containsExactly("tenant_id");
+        assertThat(analyzer.analyze("select tenant_id, a.amount" + from).candidateKeyColumns()).containsExactly("tenant_id");
+        joinedMetadata("tenant_id", "integer");
+        columns("tenant_id", "account_id");
+        assertThatThrownBy(() -> analyzer.analyze("select d.*" + from)).hasMessageContaining("首表");
+    }
+
+    @Test
+    void followsUsingColumnProvenanceForBareColumnsAndUnqualifiedStars() throws Exception {
+        joinedMetadata("tenant_id", "integer");
+        columns("tenant_id", "amount");
+        for (String projection : List.of("tenant_id, a.amount", "*")) {
+            for (String join : List.of("inner join", "left join")) {
+                assertThat(analyzer.analyze("select " + projection + " from acct_master a " + join
+                        + " details d using (tenant_id)").candidateKeyColumns()).containsExactly("tenant_id");
+            }
+            for (String join : List.of("right join", "full join")) {
+                String sql = "select " + projection + " from acct_master a " + join + " details d using (tenant_id)";
+                assertThatThrownBy(() -> analyzer.analyze(sql)).hasMessageContaining("首表");
+                assertThatThrownBy(() -> analyzer.analyze(sql + " left join extra e using (tenant_id)"))
+                        .hasMessageContaining("首表");
+            }
+        }
+        assertThat(analyzer.analyze("select a.tenant_id, a.amount from acct_master a full join details d "
+                + "using (tenant_id)").candidateKeyColumns()).containsExactly("tenant_id");
+        joinedMetadata("tenant_id", "bigint");
+        assertThatThrownBy(() -> analyzer.analyze("select tenant_id, amount from acct_master "
+                + "join details using (tenant_id)")).hasMessageContaining("首表");
+    }
+
+    @Test
+    void tracesImplicitNaturalColumnsLikeUsingAndHonorsQualifiedSourceKeys() throws Exception {
+        joinedMetadata("tenant_id", "integer");
+        columns("tenant_id");
+        for (String join : List.of("natural join", "natural inner join", "natural left join")) {
+            assertThat(analyzer.analyze("select tenant_id from acct_master " + join + " details")
+                    .candidateKeyColumns()).containsExactly("tenant_id");
+        }
+        for (String join : List.of("natural right join", "natural full join")) {
+            String sql = " from acct_master a " + join + " details d";
+            assertThatThrownBy(() -> analyzer.analyze("select tenant_id" + sql)).hasMessageContaining("首表");
+            assertThat(analyzer.analyze("select a.tenant_id" + sql).candidateKeyColumns()).containsExactly("tenant_id");
+        }
     }
 
     @Test

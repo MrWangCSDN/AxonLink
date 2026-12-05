@@ -8,6 +8,8 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionTableItem;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -139,13 +141,30 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
         }
     }
 
-    @Test
-    void exportsSeparateQueriesWithSideSpecificLabelsAndOneSharedKey() throws Exception {
-        var definition = new ReplayDbCompareCustomSql(
-                "select id as \"Id\", amount as \"Balance\" from acct where state='A'", "acct",
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void exportsAndExecutesSeparateQueriesWithSideSpecificLabelsAndOneSharedKey(boolean join) throws Exception {
+        String sourceSql = join
+                ? """
+                  select a.id as "Id", a.amount + b.delta as "Balance"
+                    from acct a left join active_branch b on b.branch_no = a.id
+                   where exists (select 1 from approvals p join statuses s on s.status = p.status
+                                  where p.acct_id = a.id and s.active = 1)
+                  """
+                : "select id as \"Id\", amount as \"Balance\" from acct where state='A'";
+        String targetSql = join
+                ? """
+                  select a.cents + b.delta as "BALANCE", a.legacy_id as "ID"
+                    from old_acct a, active_branch b
+                   where b.branch_no = a.legacy_id
+                     and not exists (select 1 from approvals p, statuses s where p.status = s.status
+                                      and p.acct_id = a.legacy_id and s.active = 0)
+                  """
+                : "select cents as \"BALANCE\", legacy_id as \"ID\" from old_acct where flag=1";
+        var definition = new ReplayDbCompareCustomSql(sourceSql, "acct",
                 List.of(new ReplayDbCompareSqlColumn("id", "Id", "BIGINT", 1),
                         new ReplayDbCompareSqlColumn("balance", "Balance", "INTEGER", 2)),
-                "select cents as \"BALANCE\", legacy_id as \"ID\" from old_acct where flag=1", "old_acct",
+                targetSql, "old_acct",
                 List.of(new ReplayDbCompareSqlColumn("balance", "BALANCE", "INTEGER", 1),
                         new ReplayDbCompareSqlColumn("id", "ID", "BIGINT", 2)));
         var snapshot = table("acct", "账户", "存款组", field("id", "编号", false, 1),
@@ -171,6 +190,14 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
                 statement.execute("create table old_acct(legacy_id bigint primary key, cents int, flag int)");
                 statement.execute("insert into acct values(10,110,'A'),(11,0,'B')");
                 statement.execute("insert into old_acct values(10,220,1),(11,0,0)");
+                if (join) {
+                    statement.execute("create table active_branch(branch_no int primary key, delta int)");
+                    statement.execute("insert into active_branch values(10,5),(11,9)");
+                    statement.execute("create table approvals(acct_id int, status int)");
+                    statement.execute("insert into approvals values(10,1),(10,1),(11,0)");
+                    statement.execute("create table statuses(status int primary key, active int)");
+                    statement.execute("insert into statuses values(1,1),(0,0)");
+                }
                 statement.execute(insert);
                 try (var row = statement.executeQuery("select * from " + target);
                      var queries = connection.createStatement()) {
@@ -182,7 +209,8 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
                             assertEquals("id", result.getMetaData().getColumnLabel(1));
                             assertEquals("balance", result.getMetaData().getColumnLabel(2));
                             assertEquals(10, result.getInt(1));
-                            assertEquals(side.equals("orig") ? 110 : 220, result.getInt(2));
+                            int amount = side.equals("orig") ? 110 : 220;
+                            assertEquals(join ? amount + 5 : amount, result.getInt(2));
                             assertFalse(result.next());
                         }
                     }

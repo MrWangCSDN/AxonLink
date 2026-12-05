@@ -3,8 +3,10 @@ package com.axonlink.ai.replay.dbcompare.service;
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
-import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
-import com.alibaba.druid.sql.ast.statement.SQLSelectQueryBlock;
+import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
+import com.alibaba.druid.sql.ast.statement.SQLTableSource;
+import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlAnalyzer.ParsedSql;
+import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlAnalyzer.TableBinding;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
@@ -13,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -40,21 +43,32 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         return List.copyOf(available);
     }
 
-    /** Dual queries can rename different physical keys to the same result name. Only direct columns carry an index. */
-    static Map<String, String> directColumns(SQLSelectQueryBlock query, ReplayBaseMetadataSnapshot table) {
-        var from = (SQLExprTableSource) query.getFrom();
-        String qualifier = from.getAlias() == null ? table.tableName() : sqlIdentifier(from.getAlias());
+    /** Maps result names onto the indexed columns of the first outer FROM occurrence. */
+    static Map<String, String> directColumns(ParsedSql parsed, Map<String, ReplayBaseMetadataSnapshot> metadata) {
+        var query = parsed.query();
+        var first = parsed.outerTables().get(0);
+        String qualifier = first.qualifier();
+        var table = metadata.get(first.tableName());
+        boolean joined = parsed.outerTables().size() > 1;
+        Set<String> firstColumns = new HashSet<>();
+        table.columns().forEach(column -> firstColumns.add(column.columnName()));
+        Set<String> visible = new HashSet<>(firstColumns);
+        if (joined) {
+            var output = joinOutput(query.getFrom(), parsed.outerTables().iterator(), first, metadata);
+            visible.removeIf(name -> !output.get(name).fromFirst());
+        }
         Map<String, String> projected = new LinkedHashMap<>();
         for (var item : query.getSelectList()) {
             var expression = item.getExpr();
             String physical;
             if (expression instanceof SQLIdentifierExpr identifier) {
                 physical = sqlIdentifier(identifier.getName());
+                if (joined && !visible.contains(physical)) continue;
             } else if (expression instanceof SQLPropertyExpr reference
                     && reference.getOwner() instanceof SQLIdentifierExpr owner
                     && sqlIdentifier(owner.getName()).equals(qualifier)) {
                 if ("*".equals(reference.getName())) {
-                    addStarColumns(projected, table);
+                    addStarColumns(projected, firstColumns);
                     continue;
                 }
                 physical = sqlIdentifier(reference.getName());
@@ -63,7 +77,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                         && sqlIdentifier(owner.getName()).equals(qualifier))
                     && (star.getExcept() == null || star.getExcept().isEmpty())
                     && (star.getReplace() == null || star.getReplace().isEmpty())) {
-                addStarColumns(projected, table);
+                addStarColumns(projected, star.getOwner() == null ? visible : firstColumns);
                 continue;
             } else {
                 continue;
@@ -75,11 +89,53 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         return projected;
     }
 
-    private static void addStarColumns(Map<String, String> projected, ReplayBaseMetadataSnapshot table) {
-        for (var column : table.columns()) {
-            String name = canonicalName(column.columnName());
-            if (name != null) projected.put(name, column.columnName());
+    private static void addStarColumns(Map<String, String> projected, Set<String> names) {
+        for (String physical : names) {
+            String name = canonicalName(physical);
+            if (name != null) projected.put(name, physical);
         }
+    }
+
+    /** A bare name or * sees the joined row, whereas first_alias.* reads the base table directly. */
+    private record JoinedColumn(String type, boolean fromFirst) { }
+
+    private static Map<String, JoinedColumn> joinOutput(SQLTableSource from, Iterator<TableBinding> tables,
+            TableBinding first, Map<String, ReplayBaseMetadataSnapshot> metadata) {
+        if (!(from instanceof SQLJoinTableSource join)) {
+            TableBinding table = tables.next();
+            var snapshot = metadata.get(table.tableName());
+            if (snapshot == null || !snapshot.tableExists()) {
+                throw new IllegalArgumentException("缺少外层关联表的结构：" + table.tableName());
+            }
+            var columns = new HashMap<String, JoinedColumn>();
+            for (var column : snapshot.columns()) {
+                columns.put(column.columnName(), new JoinedColumn(column.dataType(), table.equals(first)));
+            }
+            return columns;
+        }
+        var left = joinOutput(join.getLeft(), tables, first, metadata);
+        var right = joinOutput(join.getRight(), tables, first, metadata);
+        Set<String> merged = new HashSet<>();
+        for (var column : join.getUsing()) {
+            if (column instanceof SQLIdentifierExpr id) merged.add(sqlIdentifier(id.getName()));
+        }
+        boolean natural = join.isNatural() || switch (join.getJoinType()) {
+            case NATURAL_JOIN, NATURAL_INNER_JOIN, NATURAL_LEFT_JOIN, NATURAL_RIGHT_JOIN -> true;
+            default -> false;
+        };
+        boolean useLeft = switch (join.getJoinType()) {
+            case RIGHT_OUTER_JOIN, FULL_OUTER_JOIN, NATURAL_RIGHT_JOIN -> false;
+            default -> true;
+        };
+        right.forEach((name, rightColumn) -> left.merge(name, rightColumn, (leftColumn, other) -> {
+            // ON keeps both names. USING with different types may coerce a key to a different value.
+            if ((!natural && !merged.contains(name)) || leftColumn.type() == null
+                    || !leftColumn.type().equals(other.type())) {
+                return new JoinedColumn(null, false);
+            }
+            return new JoinedColumn(leftColumn.type(), useLeft && leftColumn.fromFirst());
+        }));
+        return left;
     }
 
     record Projections(Map<String, String> physicalByResult, List<ReplayBaseKeyOption> indexes) {
@@ -158,7 +214,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         }
     }
 
-    private static String sqlIdentifier(String name) {
+    static String sqlIdentifier(String name) {
         if (name.length() >= 2 && name.startsWith("\"") && name.endsWith("\"")) {
             return name.substring(1, name.length() - 1).replace("\"\"", "\"");
         }
