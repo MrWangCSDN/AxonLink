@@ -60,6 +60,32 @@ class ReplayDatabaseComparisonVersionDaoTest {
     }
 
     @Test
+    void keepsFrozenPairWhenTheSameLiveRegistrationReturnsToSharedSql() {
+        var daoLive = new ReplayDatabaseComparisonDao(jdbc);
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "id", "INTEGER", 1));
+        String sql = "SELECT id FROM acct WHERE status='A'";
+        var paired = new ReplayDbCompareCustomSql(sql, "acct", columns,
+                "SELECT orig_id AS id FROM old_acct WHERE status='1'", "old_acct", columns);
+        var shared = new ReplayDbCompareCustomSql(sql, "acct", columns);
+        var reg = registration(1L, 1L, "acct_1", "账户", "存款组", "100", "张三",
+                List.of(field("id", "编号", 1, true, 1))).withCustomSql(paired);
+        long id = daoLive.insertRegistration(reg);
+        var live = daoLive.findByIdIncludingDeleted(id);
+        assertEquals(paired, live.customSql());
+        long version = dao.insertVersion("frozen-pair", "d".repeat(64), 1, 1, "100", "张三", now, 1);
+        long snapshot = dao.insertVersionTable(version, live);
+        dao.insertVersionFields(snapshot, live.fields());
+
+        assertTrue(daoLive.updateCustomSqlRegistration(id, live.version(), live.withCustomSql(shared)));
+        assertEquals(shared, daoLive.findByIdIncludingDeleted(id).customSql());
+        assertEquals(paired, dao.findCompleteSnapshot(version).get(0).customSql());
+        var page = dao.searchVersion("frozen-pair", ReplayDbCompareVersionQuery.empty(0, 20));
+        assertEquals(1, page.total());
+        assertEquals("acct_1", page.items().get(0).comparisonCode());
+        assertEquals(paired, page.items().get(0).customSql());
+    }
+
+    @Test
     void frozenSamplesUseExactFiltersAndLinkedSelfExcludingHeaderCandidates() throws Exception {
         com.axonlink.ai.replay.dbcompare.ReplayDbCompareSampleLimitMigrationFixture.apply(jdbc);
         long version = dao.insertVersion("sample-version", "c".repeat(64), 5, 5, "100", "张三", now);

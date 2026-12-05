@@ -4,7 +4,6 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseColumnOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
-import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCompiledScope;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterResult;
@@ -309,8 +308,11 @@ public class ReplayDatabaseComparisonVersionService {
             List<String> fields = registration.fields().stream()
                     .sorted(Comparator.comparingInt(ReplayDbCompareField::comparisonOrder))
                     .map(ReplayDbCompareField::columnName).toList();
-            var prepared = customSqlAnalyzer.prepare(registration.customSql().sql(), fields,
-                    savedKey.columnNames(), registration.compareLimit());
+            var definition = registration.customSql();
+            var prepared = definition.targetSql() == null
+                    ? customSqlAnalyzer.prepare(definition.sql(), fields, savedKey.columnNames(), registration.compareLimit())
+                    : customSqlAnalyzer.prepare(definition.sql(), definition.targetSql(), fields,
+                            savedKey.columnNames(), registration.compareLimit());
             var analysis = prepared.analysis();
             if (!normalize(registration.sourceTableName()).equals(normalize(analysis.sourceTableName()))) {
                 throw new IllegalArgumentException("关联基础表在创建后固定，请修正 SQL 来源表");
@@ -332,7 +334,7 @@ public class ReplayDatabaseComparisonVersionService {
                     prepared.fields(), null, registration.compareLimit(), prepared.comparisonKey().columnNames(), null, null)
                     .withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum())
                     .withComparisonKey(prepared.comparisonKey())
-                    .withCustomSql(new ReplayDbCompareCustomSql(analysis.sql(), analysis.sourceTableName(), analysis.resultColumns()))
+                    .withCustomSql(prepared.definition())
                     .withConfigurationIdentity(registration.configurationIdentity()));
         } catch (ReplayBaseDatabaseUnavailableException exception) {
             errors.add(gateError(registration, ReplayDbCompareMetadataStatus.UNAVAILABLE,

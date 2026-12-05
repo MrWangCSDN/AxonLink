@@ -29,7 +29,9 @@ import com.alibaba.druid.sql.ast.statement.SQLSelectStatement;
 import com.alibaba.druid.sql.dialect.postgresql.ast.stmt.PGSelectQueryBlock;
 import com.alibaba.druid.sql.dialect.postgresql.visitor.PGASTVisitorAdapter;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
@@ -102,6 +104,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     public ReplayDbCompareSqlAnalysis analyze(String sql) {
+        return inspect(sql, false).analysis();
+    }
+
+    private Inspection inspect(String sql, boolean directProjectionKeys) {
         ParsedSql parsed = parseSql(sql);
         String schema = properties.getBaseSchema();
         if (schema == null || !SCHEMA.matcher(schema.trim()).matches()) {
@@ -122,12 +128,17 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 throw new IllegalArgumentException("来源表缺少有效主键或唯一索引：" + parsed.sourceTableName());
             }
             List<ReplayDbCompareSqlColumn> columns = resultColumns(connection, parsed.sql());
-            var availableKeys = ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions());
+            var projections = directProjectionKeys ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
+                    ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed.query(), source), source.keyOptions()) : null;
+            var availableKeys = projections == null
+                    ? ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions())
+                    : projections.availableKeys(columns);
             if (availableKeys.isEmpty()) {
                 throw new IllegalArgumentException("SQL 结果字段未包含来源表任何一组完整主键或唯一索引，请修改 SQL 后重新解析");
             }
-            return new ReplayDbCompareSqlAnalysis(parsed.sql(), schema, parsed.sourceTableName(), comment,
+            var analysis = new ReplayDbCompareSqlAnalysis(parsed.sql(), schema, parsed.sourceTableName(), comment,
                     columns, availableKeys.get(0).columnNames(), availableKeys);
+            return new Inspection(analysis, projections);
         } catch (SQLException exception) {
             String state = exception.getSQLState();
             if (state != null && (state.startsWith("22")
@@ -138,37 +149,125 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
+    public AnalyzedQueries analyzePair(String sql, String targetSql) {
+        return analyzePair(sql, targetSql, List.of());
+    }
+
+    private AnalyzedQueries analyzePair(String sql, String targetSql, List<String> preferredKeys) {
+        var sourceSide = analyzeSide(sql, "源库");
+        var targetSide = analyzeSide(targetSql, "目标库");
+        var source = sourceSide.analysis();
+        var target = targetSide.analysis();
+        var targetColumns = columnsByName(target);
+        var common = source.resultColumns().stream().filter(column -> {
+            var other = targetColumns.get(column.columnName());
+            return other != null && compatibleTypes(column, other);
+        }).toList();
+        var eligible = sourceSide.projections().pairedKeys(targetSide.projections(), common, preferredKeys);
+        if (eligible.isEmpty()) {
+            throw new IllegalArgumentException("两侧 SQL 没有同名且类型兼容的一组完整主键或唯一索引结果字段，"
+                    + "请检查两侧索引列的直接投影及别名。源库候选：" + source.candidateKeyColumns()
+                    + "，目标库候选：" + target.candidateKeyColumns());
+        }
+        return new AnalyzedQueries(source, target, common, eligible);
+    }
+
+    private record Inspection(ReplayDbCompareSqlAnalysis analysis,
+                              ReplayDatabaseComparisonCustomSqlKeys.Projections projections) {}
+
+    private Inspection analyzeSide(String sql, String side) {
+        try {
+            return inspect(sql, true);
+        } catch (IllegalArgumentException exception) {
+            throw new IllegalArgumentException(side + " SQL：" + exception.getMessage(), exception);
+        } catch (ReplayBaseDatabaseUnavailableException exception) {
+            throw new ReplayBaseDatabaseUnavailableException(side + " SQL：" + exception.getMessage());
+        }
+    }
+
+    private static Map<String, ReplayDbCompareSqlColumn> columnsByName(ReplayDbCompareSqlAnalysis analysis) {
+        Map<String, ReplayDbCompareSqlColumn> columns = new LinkedHashMap<>();
+        analysis.resultColumns().forEach(column -> columns.put(column.columnName(), column));
+        return columns;
+    }
+
+    private static boolean compatibleTypes(ReplayDbCompareSqlColumn left, ReplayDbCompareSqlColumn right) {
+        String type = typeFamily(left.dataType());
+        return !type.isEmpty() && type.equals(typeFamily(right.dataType()));
+    }
+
+    private static String typeFamily(String dataType) {
+        if (dataType == null) return "";
+        String type = dataType.strip().toLowerCase(Locale.ROOT);
+        return switch (type) {
+            case "smallint", "integer", "bigint", "int", "int2", "int4", "int8", "numeric", "decimal",
+                    "real", "float", "float4", "float8", "double precision" -> "numeric";
+            case "char", "character", "bpchar", "varchar", "character varying", "varchar2", "nvarchar2", "text" -> "text";
+            case "bool", "boolean" -> "boolean";
+            case "timestamp without time zone" -> "timestamp";
+            case "timestamp with time zone" -> "timestamptz";
+            case "time without time zone" -> "time";
+            case "time with time zone" -> "timetz";
+            default -> type;
+        };
+    }
+
     public PreparedSql prepare(String sql, List<String> fieldNames,
+                               List<String> resultKeyColumns, Long compareLimit) {
+        return prepare(sql, null, fieldNames, resultKeyColumns, compareLimit);
+    }
+
+    public PreparedSql prepare(String sql, String targetSql, List<String> fieldNames,
                                List<String> resultKeyColumns, Long compareLimit) {
         scopeCompiler.compile(null, compareLimit, List.of());
         if (compareLimit != null) {
-            ParsedSql parsed = parseSql(sql);
-            if (parsed.select().getLimit() != null || parsed.query().getLimit() != null) {
-                throw new IllegalArgumentException("SQL LIMIT 不能同时与独立比对条数配置使用，请先将历史范围带入 SQL");
-            }
+            checkLegacyLimit(sql, targetSql == null ? "" : "源库 ");
+            if (targetSql != null) checkLegacyLimit(targetSql, "目标库 ");
         }
         List<String> selected = selectedNames(fieldNames, "至少选择一个比对字段");
         List<String> keys = selectedNames(resultKeyColumns, "至少选择一个结果比对键");
         if (!selected.containsAll(keys)) {
             throw new IllegalArgumentException("结果比对键必须包含在所选比对字段中");
         }
-        ReplayDbCompareSqlAnalysis analysis = analyze(sql);
-        if (!ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(analysis.keyOptions(), keys)) {
-            throw new IllegalArgumentException("结果比对键必须选择来源表一组完整主键或唯一索引字段");
+        var queries = targetSql == null ? AnalyzedQueries.shared(analyze(sql)) : analyzePair(sql, targetSql, keys);
+        if (!ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(queries.keyOptions(), keys)) {
+            throw new IllegalArgumentException(queries.target() == null ? "结果比对键必须选择来源表一组完整主键或唯一索引字段"
+                    : "所选结果比对键 " + keys + " 必须是两侧同名、类型兼容的一组完整主键或唯一索引字段");
         }
-        Map<String, ReplayDbCompareSqlColumn> columns = new LinkedHashMap<>();
-        analysis.resultColumns().forEach(column -> columns.put(column.columnName(), column));
+        var columns = columnsByName(queries.source());
+        var targetColumns = queries.target() == null ? Map.<String, ReplayDbCompareSqlColumn>of() : columnsByName(queries.target());
         List<ReplayDbCompareField> fields = new ArrayList<>();
         for (String name : selected) {
             ReplayDbCompareSqlColumn column = columns.get(name);
             if (column == null) {
-                throw new IllegalArgumentException("SQL 结果字段不存在：" + name);
+                throw new IllegalArgumentException((queries.target() == null ? "" : "源库 ") + "SQL 结果字段不存在：" + name);
+            }
+            if (queries.target() != null) {
+                var targetColumn = targetColumns.get(name);
+                if (targetColumn == null) throw new IllegalArgumentException("目标库 SQL 结果字段不存在：" + name);
+                if (!compatibleTypes(column, targetColumn)) {
+                    throw new IllegalArgumentException("结果字段 " + name + " 类型不兼容，源库 " + column.dataType()
+                            + "，目标库 " + targetColumn.dataType() + "，请统一两侧 SQL 的输出类型");
+                }
             }
             fields.add(new ReplayDbCompareField(name, column.columnLabel(), column.ordinalPosition(),
                     false, fields.size() + 1, null, true));
         }
-        return new PreparedSql(analysis, fields,
+        return new PreparedSql(queries.source(), queries.target(), fields,
                 new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", keys));
+    }
+
+    private static void checkLegacyLimit(String sql, String side) {
+        ParsedSql parsed;
+        try {
+            parsed = parseSql(sql);
+        } catch (IllegalArgumentException exception) {
+            if (side.isEmpty()) throw exception;
+            throw new IllegalArgumentException(side + "SQL：" + exception.getMessage(), exception);
+        }
+        if (parsed.select().getLimit() != null || parsed.query().getLimit() != null) {
+            throw new IllegalArgumentException(side + "SQL LIMIT 不能同时与独立比对条数配置使用，请先将历史范围带入 SQL");
+        }
     }
 
     public ReplayDbCompareCustomSqlDraft prepareDraft(ReplayDbCompareCustomSqlDraftRequest request) {
@@ -450,11 +549,30 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
-    public record PreparedSql(ReplayDbCompareSqlAnalysis analysis,
-                              List<ReplayDbCompareField> fields,
-                              ReplayDbCompareKeySelection comparisonKey) {
+    public record AnalyzedQueries(ReplayDbCompareSqlAnalysis source, ReplayDbCompareSqlAnalysis target,
+                                  List<ReplayDbCompareSqlColumn> resultColumns, List<ReplayBaseKeyOption> keyOptions) {
+        static AnalyzedQueries shared(ReplayDbCompareSqlAnalysis analysis) {
+            return new AnalyzedQueries(analysis, null, analysis.resultColumns(), analysis.keyOptions());
+        }
+    }
+
+    public record PreparedSql(ReplayDbCompareSqlAnalysis analysis, ReplayDbCompareSqlAnalysis targetAnalysis,
+                              List<ReplayDbCompareField> fields, ReplayDbCompareKeySelection comparisonKey) {
+        public PreparedSql(ReplayDbCompareSqlAnalysis analysis, List<ReplayDbCompareField> fields,
+                           ReplayDbCompareKeySelection comparisonKey) {
+            this(analysis, null, fields, comparisonKey);
+        }
+
         public PreparedSql {
             fields = List.copyOf(fields);
+        }
+
+        public ReplayDbCompareCustomSql definition() {
+            if (targetAnalysis == null) {
+                return new ReplayDbCompareCustomSql(analysis.sql(), analysis.sourceTableName(), analysis.resultColumns());
+            }
+            return new ReplayDbCompareCustomSql(analysis.sql(), analysis.sourceTableName(), analysis.resultColumns(),
+                    targetAnalysis.sql(), targetAnalysis.sourceTableName(), targetAnalysis.resultColumns());
         }
     }
 }

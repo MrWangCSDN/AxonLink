@@ -7,7 +7,6 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraft;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlDraftRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSqlSaveRequest;
-import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis;
 import org.springframework.http.HttpStatus;
 
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseColumnOption;
@@ -305,21 +304,27 @@ public class ReplayDatabaseComparisonService {
     }
 
     public Map<String, Object> analyzeCustomSql(String sql, ReplayIssueOperator operator) {
+        return analyzeCustomSql(sql, null, operator);
+    }
+
+    public Map<String, Object> analyzeCustomSql(String sql, String targetSql, ReplayIssueOperator operator) {
         requireActor(operator);
-        ReplayDbCompareSqlAnalysis analysis;
-        try {
-            analysis = customSqlAnalyzer.analyze(sql);
-        } catch (IllegalArgumentException exception) {
-            throw invalidCustomSql(exception.getMessage());
-        }
+        var queries = analyzeQueries(sql, targetSql);
+        var analysis = queries.source();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("sql", analysis.sql());
         result.put("schemaName", analysis.schemaName());
         result.put("sourceTableName", analysis.sourceTableName());
         result.put("sourceTableComment", analysis.sourceTableComment());
-        result.put("resultColumns", analysis.resultColumns());
-        result.put("candidateKeyColumns", analysis.candidateKeyColumns());
-        result.put("keyOptions", analysis.keyOptions());
+        result.put("resultColumns", queries.resultColumns());
+        result.put("candidateKeyColumns", queries.target() == null ? analysis.candidateKeyColumns()
+                : queries.keyOptions().get(0).columnNames());
+        result.put("keyOptions", queries.keyOptions());
+        if (queries.target() != null) {
+            result.put("targetSql", queries.target().sql());
+            result.put("targetTableName", queries.target().sourceTableName());
+            result.put("targetResultColumns", queries.target().resultColumns());
+        }
         var person = tablePersonDao == null ? null : tablePersonDao.findByTableName(analysis.sourceTableName());
         result.put("domainName", person == null ? "" : person.domain());
         result.put("reviserName", person == null ? "" : person.developer());
@@ -340,14 +345,23 @@ public class ReplayDatabaseComparisonService {
     }
 
     public List<ReplayDbCompareRegistration> customSqlConfigurations(String sql, ReplayIssueOperator operator) {
+        return customSqlConfigurations(sql, null, operator);
+    }
+
+    public List<ReplayDbCompareRegistration> customSqlConfigurations(
+            String sql, String targetSql, ReplayIssueOperator operator) {
         requireActor(operator);
-        ReplayDbCompareSqlAnalysis analysis;
+        var source = analyzeQueries(sql, targetSql).source();
+        return dao.findActiveBySchemaAndSourceWithFields(source.schemaName(), source.sourceTableName());
+    }
+
+    private ReplayDatabaseComparisonCustomSqlAnalyzer.AnalyzedQueries analyzeQueries(String sql, String targetSql) {
         try {
-            analysis = customSqlAnalyzer.analyze(sql);
+            return targetSql == null ? ReplayDatabaseComparisonCustomSqlAnalyzer.AnalyzedQueries.shared(customSqlAnalyzer.analyze(sql))
+                    : customSqlAnalyzer.analyzePair(sql, targetSql);
         } catch (IllegalArgumentException exception) {
             throw invalidCustomSql(exception.getMessage());
         }
-        return dao.findActiveBySchemaAndSourceWithFields(analysis.schemaName(), analysis.sourceTableName());
     }
 
     public ReplayDbCompareRegistration createCustomSql(
@@ -391,6 +405,9 @@ public class ReplayDatabaseComparisonService {
         requireVersion(snapshot, request.version());
         if (!identifier(snapshot.sourceTableName()).equals(identifier(request.sourceTableName()))) {
             throw new IllegalArgumentException("自定义 SQL 的关联基础表创建后不能更换");
+        }
+        if (snapshot.customSql() != null && snapshot.customSql().targetSql() != null && request.targetSqlInput() == null) {
+            throw invalidCustomSql("此配置已有目标库 SQL，请刷新页面并明确选择保留目标库 SQL 或改回两库共用");
         }
         int partitions = partitionForSave(request.partitionNum(), snapshot.partitionNum(), operator);
         int samples = sampleForSave(request.sampleLimit(), snapshot.sampleLimit(), operator);
@@ -451,7 +468,13 @@ public class ReplayDatabaseComparisonService {
     }
 
     private ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql prepareCustomSql(ReplayDbCompareCustomSqlSaveRequest request) {
-        var prepared = prepareCustomSql(request.sql(), request.fieldNames(), request.resultKeyColumns(), request.compareLimit());
+        ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql prepared;
+        try {
+            prepared = prepareCustomSql(request.sql(), request.targetSql(), request.fieldNames(),
+                    request.resultKeyColumns(), request.compareLimit());
+        } catch (IllegalArgumentException exception) {
+            throw invalidCustomSql(exception.getMessage());
+        }
         if (!identifier(prepared.analysis().sourceTableName()).equals(identifier(request.sourceTableName()))) {
             throw new ReplayDatabaseComparisonGenerationException(HttpStatus.UNPROCESSABLE_ENTITY,
                     "CUSTOM_SQL_SOURCE_MISMATCH", "SQL 来源表与关联基础表不一致", null);
@@ -460,12 +483,9 @@ public class ReplayDatabaseComparisonService {
     }
 
     private ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql prepareCustomSql(
-            String sql, List<String> fields, List<String> keys, Long limit) {
-        try {
-            return customSqlAnalyzer.prepare(sql, fields, keys, limit);
-        } catch (IllegalArgumentException exception) {
-            throw invalidCustomSql(exception.getMessage());
-        }
+            String sql, String targetSql, List<String> fields, List<String> keys, Long limit) {
+        return targetSql == null ? customSqlAnalyzer.prepare(sql, fields, keys, limit)
+                : customSqlAnalyzer.prepare(sql, targetSql, fields, keys, limit);
     }
 
     private ReplayDatabaseComparisonGenerationException invalidCustomSql(String reason) {
@@ -495,7 +515,7 @@ public class ReplayDatabaseComparisonService {
                 request.compareLimit(), prepared.comparisonKey().columnNames(), null)
                 .withPartitionNum(partitions).withSampleLimit(samples)
                 .withMaxPartitionNum(maximumForSave(request.maxPartitionNum(), current == null ? 64 : current.maxPartitionNum())).withComparisonKey(prepared.comparisonKey())
-                .withCustomSql(new ReplayDbCompareCustomSql(analysis.sql(), analysis.sourceTableName(), analysis.resultColumns()))
+                .withCustomSql(prepared.definition())
                 .withConfigurationIdentity(configuredIdentity(analysis.sourceTableName(), request.displayName(), current));
     }
 
@@ -814,12 +834,16 @@ public class ReplayDatabaseComparisonService {
             if (key == null || !"RESULT_KEY".equals(key.indexType())) {
                 throw new IllegalArgumentException("结果比对键未配置");
             }
-            var prepared = customSqlAnalyzer.prepare(definition.sql(), fields.stream()
+            var prepared = prepareCustomSql(definition.sql(), definition.targetSql(), fields.stream()
                     .sorted(Comparator.comparingInt(ReplayDbCompareField::comparisonOrder))
                     .map(ReplayDbCompareField::columnName).toList(), key.columnNames(), limit);
             if (!identifier(schema).equals(identifier(prepared.analysis().schemaName()))
                     || !identifier(definition.sourceTableName()).equals(identifier(prepared.analysis().sourceTableName()))) {
                 throw new IllegalArgumentException("SQL 来源表与登记不一致");
+            }
+            if (definition.targetSql() != null && !identifier(definition.targetTableName())
+                    .equals(identifier(prepared.targetAnalysis().sourceTableName()))) {
+                throw new IllegalArgumentException("目标库 SQL 关联表与登记不一致");
             }
             return ReplayDbCompareMetadataValidation.valid();
         } catch (IllegalArgumentException exception) {

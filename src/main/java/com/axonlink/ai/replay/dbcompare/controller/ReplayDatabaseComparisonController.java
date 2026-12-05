@@ -208,7 +208,9 @@ public class ReplayDatabaseComparisonController {
     @PostMapping("/custom-sql/analyze")
     public R<Map<String, Object>> analyzeCustomSql(@RequestBody Map<String, String> body,
                                                   HttpServletRequest request) {
-        return R.ok(service.analyzeCustomSql(body.get("sql"), requireRegistrationOperator(request)));
+        var operator = requireRegistrationOperator(request);
+        return R.ok(body.get("targetSql") == null ? service.analyzeCustomSql(body.get("sql"), operator)
+                : service.analyzeCustomSql(body.get("sql"), body.get("targetSql"), operator));
     }
 
     @PostMapping("/custom-sql/prepare-draft")
@@ -221,7 +223,9 @@ public class ReplayDatabaseComparisonController {
     @PostMapping("/custom-sql/configurations")
     public R<List<ReplayDbCompareRegistration>> customSqlConfigurations(@RequestBody Map<String, String> body,
                                                                         HttpServletRequest request) {
-        return R.ok(service.customSqlConfigurations(body.get("sql"), requireRegistrationOperator(request)));
+        var operator = requireRegistrationOperator(request);
+        return R.ok(body.get("targetSql") == null ? service.customSqlConfigurations(body.get("sql"), operator)
+                : service.customSqlConfigurations(body.get("sql"), body.get("targetSql"), operator));
     }
 
     @PostMapping("/custom-sql")

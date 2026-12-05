@@ -36,6 +36,42 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
     private ReplayDatabaseComparisonVersionService versionService;
 
     @Test
+    void createsDualSqlAndRequiresExplicitTargetNullToReturnToSharedMode() throws Exception {
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var payload = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(
+                request("两侧查询", SQL, null, "source_table", 1));
+        assertFalse(payload.has("targetSql"));
+        var source = analysis(SQL);
+        String targetSql = "select old_id as id, amount as total_amt from legacy_table";
+        var target = new ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "legacy_table", null,
+                source.resultColumns(), List.of("id"));
+        var fields = List.of(new ReplayDbCompareField("id", "id", 1, false, 1),
+                new ReplayDbCompareField("total_amt", "total_amt", 2, false, 2));
+        var key = new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id"));
+        var prepared = new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(source, target, fields, key);
+        doReturn(prepared).when(analyzer).prepare(eq(SQL), eq(targetSql), any(), any(), any());
+        payload.put("targetSql", targetSql);
+        var saved = service.createCustomSql(json.treeToValue(payload, ReplayDbCompareCustomSqlSaveRequest.class), operator());
+        assertEquals(prepared.definition(), saved.customSql());
+        assertEquals(ReplayDbCompareMetadataStatus.VALID, service.detail(saved.id()).metadataValidation().status());
+        payload.put("version", saved.version());
+        payload.remove("targetSql");
+        var oldRequest = json.treeToValue(payload, ReplayDbCompareCustomSqlSaveRequest.class);
+        assertNull(oldRequest.targetSqlInput());
+        var blocked = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.updateCustomSql(saved.id(), oldRequest, operator()));
+        assertTrue(blocked.getMessage().contains("目标库 SQL"));
+        assertEquals(prepared.definition(), dao.findByIdIncludingDeleted(saved.id()).customSql());
+        payload.putNull("targetSql");
+        var sharedRequest = json.treeToValue(payload, ReplayDbCompareCustomSqlSaveRequest.class);
+        assertNotNull(sharedRequest.targetSqlInput());
+        var shared = service.updateCustomSql(saved.id(), sharedRequest, operator());
+        assertNull(shared.customSql().targetSql());
+        assertEquals(saved.comparisonCode(), shared.comparisonCode());
+        assertEquals(saved.version() + 1, shared.version());
+    }
+
+    @Test
     void preparesDraftsAndReportsUnconvertibleScopesWithoutWritingRegistrationsOrAudits() {
         service.setCustomSqlAnalyzer(new ReplayDatabaseComparisonCustomSqlAnalyzer(null, null, null));
         var columns = List.of(new ReplayDbCompareSqlColumn("id", "ID", "bigint", 1));

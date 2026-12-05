@@ -198,9 +198,7 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                                    List<ReplayDbCompareConfigScriptValidationError> errors) {
         try {
             var definition = table.customSql();
-            var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(definition.sql());
-            if (!parsed.sourceTableName().equals(definition.sourceTableName())
-                    || !parsed.sourceTableName().equalsIgnoreCase(table.sourceTableName())) {
+            if (table.sourceTableName() == null || !table.sourceTableName().equalsIgnoreCase(definition.sourceTableName())) {
                 throw new IllegalArgumentException("SQL 来源表与版本快照关联表不一致");
             }
             if (hasText(table.whereSql()) || table.whereCondition() != null) {
@@ -209,21 +207,37 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
             if (table.comparisonKey() == null || !"RESULT_KEY".equals(table.comparisonKey().indexType())) {
                 throw new IllegalArgumentException("自定义 SQL 必须包含结果比对键快照");
             }
-            Map<String, ReplayDbCompareSqlColumn> columns = customColumns(table);
-            Set<Integer> positions = new HashSet<>();
-            for (ReplayDbCompareSqlColumn column : definition.resultColumns()) {
-                String name = ReplayDatabaseComparisonCustomSqlAnalyzer.canonicalColumnName(column.columnLabel());
-                if (!name.equals(column.columnName()) || column.ordinalPosition() < 1
-                        || !positions.add(column.ordinalPosition())) {
-                    throw new IllegalArgumentException("SQL 结果字段元数据不完整或存在重复列");
+            validateCustomQuery(table, definition.sql(), definition.sourceTableName(), definition.resultColumns());
+            if (definition.targetSql() != null) {
+                try {
+                    validateCustomQuery(table, definition.targetSql(), definition.targetTableName(),
+                            definition.targetResultColumns());
+                } catch (IllegalArgumentException exception) {
+                    throw new IllegalArgumentException("目标库：" + exception.getMessage(), exception);
                 }
-            }
-            if (columns.size() != definition.resultColumns().size()
-                    || table.fields().stream().anyMatch(field -> !columns.containsKey(field.columnName()))) {
-                throw new IllegalArgumentException("SQL 所选字段缺少结果元数据快照");
             }
         } catch (IllegalArgumentException exception) {
             errors.add(error(table.tableName(), null, exception.getMessage()));
+        }
+    }
+
+    private void validateCustomQuery(ReplayDbCompareVersionTableItem table, String sql, String physicalTable,
+                                     List<ReplayDbCompareSqlColumn> resultColumns) {
+        var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql);
+        if (!parsed.sourceTableName().equals(physicalTable)) {
+            throw new IllegalArgumentException("SQL 来源表与版本快照关联表不一致");
+        }
+        Set<String> names = new HashSet<>();
+        Set<Integer> positions = new HashSet<>();
+        for (var column : resultColumns) {
+            String name = ReplayDatabaseComparisonCustomSqlAnalyzer.canonicalColumnName(column.columnLabel());
+            if (!name.equals(column.columnName()) || !names.add(name) || column.ordinalPosition() < 1
+                    || !positions.add(column.ordinalPosition())) {
+                throw new IllegalArgumentException("SQL 结果字段元数据不完整或存在重复列");
+            }
+        }
+        if (table.fields().stream().anyMatch(field -> !names.contains(field.columnName()))) {
+            throw new IllegalArgumentException("SQL 所选字段缺少结果元数据快照");
         }
     }
 
@@ -309,10 +323,17 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                             + (maxPartitionNums != null ? "," + maxPartitionNums.get(table.tableName()) : "")
                             + (configurationMetadata ? "," + quoteNamed(table.sourceTableName())
                                     + "," + quoteNamed(table.configurationName())
-                                    + "," + quoteNamed(table.customSql() == null
-                                            ? (table.whereSql() == null ? "" : table.whereSql()) : table.customSql().sql()) : "")
+                                    + "," + quoteNamed(configurationScope(table)) : "")
                             + ")";
                 });
+    }
+
+    private String configurationScope(ReplayDbCompareVersionTableItem table) {
+        var custom = table.customSql();
+        if (custom == null) return table.whereSql() == null ? "" : table.whereSql();
+        if (custom.targetSql() == null) return custom.sql();
+        return "源库：" + custom.sourceTableName() + "；目标库：" + custom.targetTableName()
+                + "（分别见 orig_sql 和 dest_sql）";
     }
 
     private void writeFieldRows(
@@ -361,9 +382,13 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                         + "  (bcomp_index,orig_sql,orig_database_id,dest_sql,dest_database_id)\nVALUES\n",
                 index -> {
                     ReplayDbCompareVersionTableItem table = tables.get(index);
-                    String select = table.customSql() == null ? tableSelect(table) : customSelect(table);
-                    return "(" + (index + 1) + "," + quoteQuery(table, select + "orig",named) + ",1,"
-                            + quoteQuery(table, select + "dest",named) + ",2)";
+                    var definition = table.customSql();
+                    String source = definition == null ? tableSelect(table)
+                            : customSelect(table, definition.sql(), definition.resultColumns());
+                    String target = definition != null && definition.targetSql() != null
+                            ? customSelect(table, definition.targetSql(), definition.targetResultColumns()) : source;
+                    return "(" + (index + 1) + "," + quoteQuery(table, source + "orig",named) + ",1,"
+                            + quoteQuery(table, target + "dest",named) + ",2)";
                 });
     }
 
@@ -384,12 +409,14 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
         return select.append(") ").toString();
     }
 
-    private String customSelect(ReplayDbCompareVersionTableItem table) {
-        Map<String, ReplayDbCompareSqlColumn> columns = customColumns(table);
+    private String customSelect(ReplayDbCompareVersionTableItem table, String query,
+                                List<ReplayDbCompareSqlColumn> resultColumns) {
+        Map<String, ReplayDbCompareSqlColumn> columns = new HashMap<>();
+        resultColumns.forEach(column -> columns.put(column.columnName(), column));
         String fields = String.join(",", orderedFields(table).stream().map(field ->
                 "result_q." + quoteIdentifier(columns.get(field.columnName()).columnLabel())
                         + " as " + quoteIdentifier(field.columnName())).toList());
-        String sql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(table.customSql().sql()).sql();
+        String sql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(query).sql();
         StringBuilder select = new StringBuilder("(select ").append(fields)
                 .append(" from (\n").append(sql).append("\n) result_q");
         if (table.compareLimit() != null) {
@@ -399,12 +426,6 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                     .append(" limit ").append(table.compareLimit());
         }
         return select.append(") ").toString();
-    }
-
-    private Map<String, ReplayDbCompareSqlColumn> customColumns(ReplayDbCompareVersionTableItem table) {
-        Map<String, ReplayDbCompareSqlColumn> columns = new HashMap<>();
-        table.customSql().resultColumns().forEach(column -> columns.put(column.columnName(), column));
-        return columns;
     }
 
     private String quoteIdentifier(String name) {

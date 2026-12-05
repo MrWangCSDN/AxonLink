@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.sql.DriverManager;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -135,6 +136,81 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
             assertTrue(output.contains("(1,'tenant_id','1','租户','2','2','1','0')"));
             assertFalse(output.contains(";) result_q"));
             assertTrue(output.contains("'SQL_123456','汇总比对'"));
+        }
+    }
+
+    @Test
+    void exportsSeparateQueriesWithSideSpecificLabelsAndOneSharedKey() throws Exception {
+        var definition = new ReplayDbCompareCustomSql(
+                "select id as \"Id\", amount as \"Balance\" from acct where state='A'", "acct",
+                List.of(new ReplayDbCompareSqlColumn("id", "Id", "BIGINT", 1),
+                        new ReplayDbCompareSqlColumn("balance", "Balance", "INTEGER", 2)),
+                "select cents as \"BALANCE\", legacy_id as \"ID\" from old_acct where flag=1", "old_acct",
+                List.of(new ReplayDbCompareSqlColumn("balance", "BALANCE", "INTEGER", 1),
+                        new ReplayDbCompareSqlColumn("id", "ID", "BIGINT", 2)));
+        var snapshot = table("acct", "账户", "存款组", field("id", "编号", false, 1),
+                field("balance", "余额", false, 2)).withCustomSql(definition)
+                .withComparisonKey(new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id")));
+        var tables = List.of(snapshot);
+        var newScript = generator.generateNew("dual", tables);
+        assertTrue(sql(newScript).contains("源库：acct；目标库：old_acct"));
+        assertEquals(1, newScript.tableCount());
+        assertEquals(2, newScript.fieldCount());
+        for (var artifact : List.of(newScript, generator.generate("dual", tables),
+                generator.generateNamed("dual", tables, Map.of("acct", 64)))) {
+            String script = sql(artifact);
+            assertTrue(script.contains("(1,'id','1','编号','1','1','1','0')"));
+            assertTrue(script.contains("(1,'balance','1','余额','2','2','0','0')"));
+            int start = script.indexOf("INSERT INTO tss_bcomp_table_sql");
+            String insert = script.substring(start, script.indexOf(";\n\n", start));
+            String target = insert.contains("tss_bcomp_table_sql_new") ? "tss_bcomp_table_sql_new" : "tss_bcomp_table_sql";
+            try (var connection = DriverManager.getConnection("jdbc:h2:mem:;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE");
+                 var statement = connection.createStatement()) {
+                statement.execute("create table " + target + "(bcomp_index int, orig_sql text, orig_database_id int, dest_sql text, dest_database_id int)");
+                statement.execute("create table acct(id bigint primary key, amount int, state char)");
+                statement.execute("create table old_acct(legacy_id bigint primary key, cents int, flag int)");
+                statement.execute("insert into acct values(10,110,'A'),(11,0,'B')");
+                statement.execute("insert into old_acct values(10,220,1),(11,0,0)");
+                statement.execute(insert);
+                try (var row = statement.executeQuery("select * from " + target);
+                     var queries = connection.createStatement()) {
+                    assertTrue(row.next());
+                    for (String side : List.of("orig", "dest")) {
+                        assertEquals(side.equals("orig") ? 1 : 2, row.getInt(side + "_database_id"));
+                        try (var result = queries.executeQuery("select * from " + row.getString(side + "_sql"))) {
+                            assertTrue(result.next());
+                            assertEquals("id", result.getMetaData().getColumnLabel(1));
+                            assertEquals("balance", result.getMetaData().getColumnLabel(2));
+                            assertEquals(10, result.getInt(1));
+                            assertEquals(side.equals("orig") ? 110 : 220, result.getInt(2));
+                            assertFalse(result.next());
+                        }
+                    }
+                    assertFalse(row.next());
+                }
+            }
+        }
+    }
+
+    @Test
+    void refusesMalformedOrIncompleteTargetSnapshotsInsteadOfUsingSourceQuery() {
+        var id = new ReplayDbCompareSqlColumn("id", "id", "BIGINT", 1);
+        var snapshot = table("acct", "账户", "存款组", field("id", "编号", false, 1))
+                .withComparisonKey(new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id")));
+        for (var definition : List.of(
+                new ReplayDbCompareCustomSql("select id from acct", "acct", List.of(id),
+                        "select id from target_acct", "other_table", List.of(id)),
+                new ReplayDbCompareCustomSql("select id from acct", "acct", List.of(id),
+                        "select other from target_acct", "target_acct",
+                        List.of(new ReplayDbCompareSqlColumn("other", "other", "BIGINT", 1))),
+                new ReplayDbCompareCustomSql("select id from acct", "acct", List.of(id),
+                        "select id from target_acct", "target_acct", List.of(id, id)),
+                new ReplayDbCompareCustomSql("select id from acct", "acct", List.of(id),
+                        "delete from target_acct", "target_acct", List.of(id)))) {
+            var error = assertThrows(ReplayDatabaseComparisonGenerationException.class, () ->
+                    generator.generateNew("dual", List.of(snapshot.withCustomSql(definition))));
+            var reasons = (List<?>) ((Map<?, ?>) error.data()).get("errors");
+            assertTrue(((ReplayDbCompareConfigScriptValidationError) reasons.get(0)).reason().contains("目标库"));
         }
     }
 

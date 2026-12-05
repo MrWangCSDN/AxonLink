@@ -10,6 +10,8 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionConnector;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionGroup;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionOperator;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareState;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
@@ -21,6 +23,36 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ReplayDatabaseComparisonAuditDiffTest {
 
     private final ReplayDatabaseComparisonAuditDiff diff = new ReplayDatabaseComparisonAuditDiff();
+
+    @Test
+    void auditsEnablingChangingAndRemovingTargetQueryWithoutDuplicatingSharedSql() {
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "id", "BIGINT", 1));
+        String source = "select id from acct";
+        String target = "select id from ledger";
+        var shared = state("账户", "存款", "1", "李", LocalDate.of(2026, 12, 5), false, List.of())
+                .withCustomSql(new ReplayDbCompareCustomSql(source, "acct", columns));
+        var paired = shared.withCustomSql(new ReplayDbCompareCustomSql(source, "acct", columns,
+                target, "ledger", columns));
+        var modified = shared.withCustomSql(new ReplayDbCompareCustomSql(source, "acct", columns,
+                target + " where id > 0", "ledger", columns));
+
+        var enabled = diff.compare(shared, paired, ReplayDbCompareAuditOperation.UPDATE);
+        assertEquals(List.of("customSql.targetSql", "customSql.targetTableName", "customSql.targetResultColumns"),
+                enabled.stream().map(ReplayDbCompareAuditDetailDraft::fieldCode).toList());
+        assertTrue(enabled.stream().allMatch(item -> ReplayDbCompareChangeType.ADD == item.changeType()));
+        assertEquals(target, enabled.get(0).afterValue());
+
+        var updated = diff.compare(paired, modified, ReplayDbCompareAuditOperation.UPDATE);
+        assertEquals(1, updated.size());
+        assertEquals(target, updated.get(0).beforeValue());
+        assertEquals(modified.customSql().targetSql(), updated.get(0).afterValue());
+        assertTrue(diff.compare(null, paired, ReplayDbCompareAuditOperation.CREATE).containsAll(enabled));
+        var disabled = diff.compare(paired, shared, ReplayDbCompareAuditOperation.UPDATE);
+        assertEquals(3, disabled.size());
+        assertTrue(disabled.stream().allMatch(item -> ReplayDbCompareChangeType.DELETE == item.changeType()));
+        assertEquals(target, disabled.get(0).beforeValue());
+        assertTrue(diff.compare(paired, null, ReplayDbCompareAuditOperation.DELETE).containsAll(disabled));
+    }
 
     @Test
     void auditsCustomSqlTextResultSchemaAndResultKeysWithReadableLabels() {

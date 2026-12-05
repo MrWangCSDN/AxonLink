@@ -7,6 +7,8 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionConnector;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionGroup;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionOperator;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionTree;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
@@ -21,6 +23,21 @@ class ReplayDatabaseComparisonConfigurationHasherTest {
 
     private final ReplayDatabaseComparisonConfigurationHasher hasher =
             new ReplayDatabaseComparisonConfigurationHasher();
+
+    @Test
+    void hashesChangesToTargetOnlyAndReturningToShared() {
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "id", "INTEGER", 1));
+        String sql = "SELECT id FROM acct";
+        String target = "SELECT id FROM old_acct";
+        var base = registration(1, "acct", "账户", 3, List.of(field("id", "编号", 1, true, 1)));
+        var single = base.withCustomSql(new ReplayDbCompareCustomSql(sql, "acct", columns));
+        var pair = base.withCustomSql(new ReplayDbCompareCustomSql(sql, "acct", columns, target, "old_acct", columns));
+        var edited = base.withCustomSql(new ReplayDbCompareCustomSql(sql, "acct", columns,
+                target + " WHERE id > 0", "old_acct", columns));
+        assertNotEquals(hasher.hash(List.of(pair)), hasher.hash(List.of(single)));
+        assertNotEquals(hasher.hash(List.of(pair)), hasher.hash(List.of(edited)));
+        assertEquals(hasher.hash(List.of(single)), hasher.hash(List.of(edited.withCustomSql(single.customSql()))));
+    }
 
     @Test
     void freezesThePhysicalSourceAndHumanConfigurationNameForOrdinaryAliases() {

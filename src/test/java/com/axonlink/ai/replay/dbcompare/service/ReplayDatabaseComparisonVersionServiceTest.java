@@ -11,6 +11,10 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionGroup;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionOperator;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConditionTree;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionSummary;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionGateError;
 import com.axonlink.ai.replay.dbcompare.persistence.ReplayDatabaseComparisonDao;
@@ -130,6 +134,50 @@ class ReplayDatabaseComparisonVersionServiceTest {
         assertEquals("sql_one", snapshot.tableName());
         assertEquals(registration.configurationIdentity(), snapshot.configurationIdentity());
         verify(metadataService).inspectTables(List.of("acct"));
+    }
+
+    @Test
+    void dualSqlGateRequiresFreshTargetMetadataAndFreezesItInTheGeneratedVersion() {
+        insertRegistration("acct", "账户", List.of(field("id", "编号", 1, false, 1)));
+        var keys = List.of("id");
+        var key = new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", keys);
+        var oldColumns = List.of(new ReplayDbCompareSqlColumn("id", "id", "INTEGER", 1));
+        var definition = new ReplayDbCompareCustomSql("select id from acct", "acct", oldColumns,
+                "select ref as \"ID\" from old_acct", "old_acct", oldColumns);
+        var input = registrationDao.findAllActiveWithFields().get(0).withComparisonKey(key).withCustomSql(definition);
+        assertTrue(registrationDao.updateCustomSqlRegistration(input.id(), input.version(), input));
+        when(metadataService.inspectTables(List.of("acct"))).thenReturn(Map.of("acct", metadataFor(input)));
+        var analyzer = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
+        service.setCustomSqlAnalyzer(analyzer);
+        when(analyzer.prepare(definition.sql(), definition.targetSql(), keys, keys, null))
+                .thenThrow(new IllegalArgumentException("目标库的结果比对键已失效"));
+        var blocked = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.generate("secret", "secret", operator()));
+        assertTrue(blocked.data().toString().contains("目标库的结果比对键已失效"));
+        assertNoVersionSnapshots();
+
+        var refreshedColumns = List.of(new ReplayDbCompareSqlColumn("id", "ID", "BIGINT", 1));
+        var refreshed = new ReplayDbCompareCustomSql(definition.sql(), "acct", oldColumns,
+                definition.targetSql(), "old_acct", refreshedColumns);
+        var prepared = new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(
+                new ReplayDbCompareSqlAnalysis(refreshed.sql(), "base_schema", "acct", "账户", oldColumns, keys),
+                new ReplayDbCompareSqlAnalysis(refreshed.targetSql(), "base_schema", "old_acct", "旧账户", refreshedColumns, keys),
+                input.fields(), key);
+        doReturn(prepared).when(analyzer).prepare(definition.sql(), definition.targetSql(), keys, keys, null);
+
+        var version = service.generate("secret", "secret", operator());
+        var current = registrationDao.findAllActiveWithFields().get(0);
+        assertEquals(oldColumns, current.customSql().targetResultColumns());
+        assertTrue(registrationDao.updateCustomSqlRegistration(current.id(), current.version(),
+                current.withCustomSql(new ReplayDbCompareCustomSql(definition.sql(), "acct", oldColumns))));
+        var stored = versionDao.findCompleteSnapshot(versionDao.findStoredVersion(version.versionNo()).id()).get(0);
+        assertEquals(refreshed, stored.customSql());
+        String script = new String(new ReplayDatabaseComparisonConfigScriptGenerator()
+                .generateNew(version.versionNo(), List.of(stored)).sqlContent(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(script.contains("result_q.\"ID\" as \"id\""));
+        assertTrue(script.contains("old_acct"));
+        assertEquals(1, version.customSqlCount());
+        assertEquals(1, version.fieldCount());
     }
 
     @Test

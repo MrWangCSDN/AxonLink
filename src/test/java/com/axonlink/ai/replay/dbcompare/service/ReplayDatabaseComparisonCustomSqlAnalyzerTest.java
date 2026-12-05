@@ -548,6 +548,110 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void pairsProjectedIndexAliasesAndKeepsBothCompleteJdbcShapes() throws Exception {
+        columns("source_only", "Id", "Amount");
+        var targetColumns = mockTargetQuery("ccbs_accounts", List.of("amount", "ID", "target_only"), "numeric");
+        when(targetColumns.getColumnTypeName(1)).thenReturn("decimal");
+        var targetIndex = new ReplayBaseKeyOption("target_uidx", "UNIQUE_INDEX", List.of("old_id"));
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), eq(List.of("ccbs_accounts")), eq(5)))
+                .thenReturn(Map.of("ccbs_accounts", new ReplayBaseMetadataSnapshot(true, "ccbs_accounts", null,
+                        List.of(new ReplayBaseColumnOption("old_id", null, 1, false)), List.of(targetIndex))));
+
+        String source = "select amount as source_only, a.tenant_id as \"Id\", amount as \"Amount\" from acct_master a";
+        String target = "select amount, old_id as \"ID\", amount as target_only from ccbs_accounts";
+        var prepared = analyzer.prepare(source, target, List.of("id", "amount"), List.of("id"), null);
+
+        assertThat(prepared.fields()).extracting("columnName").containsExactly("id", "amount");
+        assertThat(prepared.fields()).extracting("ordinalPosition").containsExactly(2, 3);
+        assertThat(prepared.definition().resultColumns()).extracting("columnLabel")
+                .containsExactly("source_only", "Id", "Amount");
+        assertThat(prepared.definition().targetResultColumns()).extracting("columnLabel")
+                .containsExactly("amount", "ID", "target_only");
+        assertThat(prepared.definition().targetTableName()).isEqualTo("ccbs_accounts");
+        assertThat(prepared.comparisonKey().columnNames()).containsExactly("id");
+        assertThatThrownBy(() -> analyzer.prepare(source, target, List.of("id", "source_only"), List.of("id"), null))
+                .hasMessageContaining("目标").hasMessageContaining("source_only");
+        when(targetColumns.getColumnTypeName(1)).thenReturn("text");
+        assertThatThrownBy(() -> analyzer.prepare(source, target, List.of("id", "amount"), List.of("id"), null))
+                .hasMessageContaining("amount").hasMessageContaining("类型");
+    }
+
+    @Test
+    void rejectsFakeOrIncompleteDualResultKeysAndLabelsTheFailingSide() throws Exception {
+        columns("tenant_id", "item_id", "amount");
+        String source = "select tenant_id, item_id, amount from acct_master";
+        assertThatThrownBy(() -> analyzer.prepare(source,
+                "select amount as tenant_id, item_id, amount from ccbs_accounts",
+                List.of("tenant_id"), List.of("tenant_id"), null))
+                .hasMessageContaining("目标").hasMessageContaining("主键");
+        assertThatThrownBy(() -> analyzer.prepare(source,
+                "select tenant_id, item_id, amount from " + MAIN_TABLE,
+                List.of("tenant_id"), List.of("tenant_id"), null))
+                .hasMessageContaining("两侧").hasMessageContaining("主键");
+        assertThatThrownBy(() -> analyzer.prepare(source, " ", List.of("tenant_id"), List.of("tenant_id"), null))
+                .hasMessageContaining("目标").hasMessageContaining("空");
+    }
+
+    @Test
+    void alignsRepeatedCompositeKeyProjectionsEvenWhenTheFirstAliasLeadsToTheWrongKeyComponent() throws Exception {
+        // Both keys have two components. x and y target the same component, so the source must use z + y.
+        columns("x", "z", "y", "source_only");
+        mockTargetQuery("ccbs_accounts", List.of("x", "z", "y"), "numeric");
+        var targetIndex = new ReplayBaseKeyOption("target_unique", "UNIQUE_INDEX", List.of("first_id", "last_id"));
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), eq(List.of("ccbs_accounts")), eq(5)))
+                .thenReturn(Map.of("ccbs_accounts", new ReplayBaseMetadataSnapshot(true, "ccbs_accounts", null,
+                        List.of(), List.of(targetIndex))));
+        String source = "select tenant_id as x, tenant_id as z, item_id as y, item_id as source_only from " + MAIN_TABLE;
+        String target = "select first_id as x, last_id as z, first_id as y from ccbs_accounts";
+        var result = analyzer.analyzePair(source, target);
+        assertThat(result.keyOptions()).extracting("columnNames").containsExactly(List.of("z", "y"));
+    }
+
+    @Test
+    void resolvesQualifiedStarsAndPrefersAPrimaryKeyOverOtherCommonUniqueIndexes() throws Exception {
+        columns("tenant_id", "item_id", "amount");
+        var indexes = List.of(new ReplayBaseKeyOption("item_uidx", "UNIQUE_INDEX", List.of("item_id")),
+                new ReplayBaseKeyOption("ordinary", "INDEX", List.of("amount")),
+                new ReplayBaseKeyOption("tenant_pk", "PRIMARY_KEY", List.of("tenant_id")));
+        var tableColumns = List.of(new ReplayBaseColumnOption("tenant_id", null, 1, true),
+                new ReplayBaseColumnOption("item_id", null, 2, false), new ReplayBaseColumnOption("amount", null, 3, false));
+        var table = new ReplayBaseMetadataSnapshot(true, "acct_master", null, tableColumns, indexes);
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), eq(List.of("acct_master")), eq(5)))
+                .thenReturn(Map.of("acct_master", table));
+        var result = analyzer.analyzePair("select a.* from acct_master a", "select * from acct_master");
+        assertThat(result.keyOptions()).extracting("indexName").containsExactly("tenant_pk", "item_uidx");
+        assertThat(analyzer.prepare("select a.* from acct_master a", "select * from acct_master",
+                List.of("tenant_id", "item_id"), List.of("item_id"), null).comparisonKey().columnNames())
+                .containsExactly("item_id");
+    }
+
+    @Test
+    void identifiesWhichSidesEmbeddedLimitConflictsWithALegacyExternalLimit() {
+        String sql = "select tenant_id from acct_master";
+        assertThatThrownBy(() -> analyzer.prepare(sql, sql + " limit 1", List.of("tenant_id"), List.of("tenant_id"), 5L))
+                .hasMessageContaining("目标库").hasMessageContaining("LIMIT");
+        assertThatThrownBy(() -> analyzer.prepare(sql + " limit 1", sql, List.of("tenant_id"), List.of("tenant_id"), 5L))
+                .hasMessageContaining("源库").hasMessageContaining("LIMIT");
+        verifyNoInteractions(registry);
+    }
+
+    private ResultSetMetaData mockTargetQuery(String table, List<String> labels, String type) throws Exception {
+        PreparedStatement targetStatement = mock(PreparedStatement.class);
+        ResultSet rows = mock(ResultSet.class);
+        ResultSetMetaData columns = mock(ResultSetMetaData.class);
+        when(connection.prepareStatement(org.mockito.ArgumentMatchers.contains("FROM " + table)))
+                .thenReturn(targetStatement);
+        when(targetStatement.executeQuery()).thenReturn(rows);
+        when(rows.getMetaData()).thenReturn(columns);
+        when(columns.getColumnCount()).thenReturn(labels.size());
+        for (int i = 0; i < labels.size(); i++) {
+            when(columns.getColumnLabel(i + 1)).thenReturn(labels.get(i));
+            when(columns.getColumnTypeName(i + 1)).thenReturn(type);
+        }
+        return columns;
+    }
+
     private void columns(String... labels) throws Exception {
         when(metadata.getColumnCount()).thenReturn(labels.length);
         for (int index = 0; index < labels.length; index++) {

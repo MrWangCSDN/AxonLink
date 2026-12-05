@@ -5,6 +5,8 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareAuditOperation;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareChangeType;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareState;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -53,6 +55,7 @@ public class ReplayDatabaseComparisonAuditDiff {
         addModify(details, "customSql", "自定义 SQL", sqlText(before), sqlText(after));
         addModify(details, "customSql.sourceTableName", "关联基础表", sourceTable(before), sourceTable(after));
         addModify(details, "customSql.resultColumns", "SQL 结果结构", resultSchema(before), resultSchema(after));
+        compareTarget(details, before.customSql(), after.customSql());
         addFieldDifferences(details, before.fields(), after.fields());
         return List.copyOf(details);
     }
@@ -76,6 +79,7 @@ public class ReplayDatabaseComparisonAuditDiff {
             addAdded(details, "customSql.sourceTableName", "关联基础表", sourceTable(after));
             addAdded(details, "customSql.resultColumns", "SQL 结果结构", resultSchema(after));
         }
+        compareTarget(details, null, after.customSql());
         fieldsByName(after.fields()).values().forEach(field ->
                 details.add(fieldDetail(ReplayDbCompareChangeType.ADD, field, null, fieldValue(field))));
         return List.copyOf(details);
@@ -98,9 +102,40 @@ public class ReplayDatabaseComparisonAuditDiff {
             details.add(new ReplayDbCompareAuditDetailDraft(
                     ReplayDbCompareChangeType.DELETE, "comparisonKey", "结果比对键", keyLabel(before), null));
         }
+        compareTarget(details, before.customSql(), null);
         fieldsByName(before.fields()).values().forEach(field ->
                 details.add(fieldDetail(ReplayDbCompareChangeType.DELETE, field, fieldValue(field), null)));
         return List.copyOf(details);
+    }
+
+    private void compareTarget(List<ReplayDbCompareAuditDetailDraft> details,
+                               ReplayDbCompareCustomSql before, ReplayDbCompareCustomSql after) {
+        boolean hadTarget = before != null && before.targetSql() != null;
+        boolean hasTarget = after != null && after.targetSql() != null;
+        if (!hadTarget && !hasTarget) {
+            return;
+        }
+        addTargetChange(details, "customSql.targetSql", "目标库 SQL",
+                hadTarget ? before.targetSql() : null, hasTarget ? after.targetSql() : null);
+        addTargetChange(details, "customSql.targetTableName", "目标库关联表",
+                hadTarget ? before.targetTableName() : null, hasTarget ? after.targetTableName() : null);
+        addTargetChange(details, "customSql.targetResultColumns", "目标库 SQL 结果结构",
+                hadTarget ? formatColumns(before.targetResultColumns()) : null,
+                hasTarget ? formatColumns(after.targetResultColumns()) : null);
+    }
+
+    private void addTargetChange(List<ReplayDbCompareAuditDetailDraft> details, String code, String label,
+                                 String before, String after) {
+        if (Objects.equals(before, after)) {
+            return;
+        }
+        ReplayDbCompareChangeType type = ReplayDbCompareChangeType.MODIFY;
+        if (before == null) {
+            type = ReplayDbCompareChangeType.ADD;
+        } else if (after == null) {
+            type = ReplayDbCompareChangeType.DELETE;
+        }
+        details.add(new ReplayDbCompareAuditDetailDraft(type, code, label, before, after));
     }
 
     private void addFieldDifferences(List<ReplayDbCompareAuditDetailDraft> details,
@@ -210,7 +245,11 @@ public class ReplayDatabaseComparisonAuditDiff {
         if (state.customSql() == null) {
             return null;
         }
-        return state.customSql().resultColumns().stream()
+        return formatColumns(state.customSql().resultColumns());
+    }
+
+    private String formatColumns(List<ReplayDbCompareSqlColumn> columns) {
+        return columns.stream()
                 .map(column -> column.columnName() + " [" + column.columnLabel() + "] "
                         + column.dataType() + " 第" + column.ordinalPosition() + "列")
                 .collect(java.util.stream.Collectors.joining("\n"));
