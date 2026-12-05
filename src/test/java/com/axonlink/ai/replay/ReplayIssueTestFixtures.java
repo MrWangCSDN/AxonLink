@@ -82,6 +82,9 @@ public final class ReplayIssueTestFixtures {
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY, replay_issue_id BIGINT NOT NULL, issue_key VARCHAR(1024) NOT NULL,"
                 + "from_domain VARCHAR(32) NOT NULL, to_domain VARCHAR(32) NOT NULL, operator_username VARCHAR(128),"
                 + "operator_real_name VARCHAR(128), transferred_at DATETIME NOT NULL)");
+        new ResourceDatabasePopulator(new ClassPathResource(
+                "db/daoindex/V104__replay_issue_domain_transfer_cycle.sql"))
+                .execute(jdbc.getDataSource());
         jdbc.execute("CREATE TABLE dii_replay_issue_plan_date_change ("
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY, replay_issue_id BIGINT NOT NULL, issue_key VARCHAR(1024) NOT NULL,"
                 + "planned_completion_date DATE, operator_username VARCHAR(128), operator_real_name VARCHAR(128),"

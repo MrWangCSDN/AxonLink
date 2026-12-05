@@ -93,6 +93,49 @@ class ReplayIssueFullRefreshServiceTest {
     }
 
     @Test
+    void restoringFixedIssueToNewInBaselineStartsDomainHistoryOnce() throws Exception {
+        long id = seedCurrentWithHistory("OLD", "MATCH", "旧记录", "代码问题");
+        jdbc.update("UPDATE dii_replay_issue SET issue_status='已修复',issue_domain='平台组' WHERE id=?", id);
+        Map<String, String> incoming = row("NEW", "MATCH", "再次出现", "", "");
+        incoming.put("问题状态", "新建");
+        incoming.put("领域", "结算组");
+        ReplayIssueOperator importingUser = new ReplayIssueOperator("admin", "管理员");
+        var service = service(dao);
+
+        service.fullRefresh(workbook(List.of(incoming)), importingUser);
+        service.fullRefresh(workbook(List.of(incoming)), importingUser);
+
+        Map<String, Object> current = byKey(dao.list(ALL), "MATCH");
+        assertEquals("结算组", current.get("issue_domain"));
+        assertEquals(1L, ((Number) current.get("issue_domain_transfer_count")).longValue());
+        var transfers = dao.listIssueDomainTransfers(id);
+        assertEquals(1, transfers.size());
+        assertEquals("平台组", transfers.get(0).fromDomain());
+        assertEquals("结算组", transfers.get(0).toDomain());
+        assertEquals("系统", transfers.get(0).operatorRealName());
+        assertEquals(IMPORTED_AT, transfers.get(0).transferredAt());
+    }
+
+    @Test
+    void newCycleWithoutRecognizedDomainRejectsTheRowAndRollsBackTheWorkbook() {
+        long id = seedCurrentWithHistory("OLD", "MATCH", "旧记录", "代码问题");
+        jdbc.update("UPDATE dii_replay_issue SET issue_status='已修复',issue_domain='平台组' WHERE id=?", id);
+        Map<String, String> invalid = row("ID2", "MATCH", "再次出现", "", "");
+        invalid.put("问题状态", "新建");
+        invalid.put("领域", "");
+        var file = workbook(List.of(row("ID1", "EARLIER", "前一行", "", ""), invalid));
+
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> service(dao).fullRefresh(file, ReplayIssueOperator.system()));
+
+        assertTrue(error.getMessage().contains("页签“基础数据”第 3 行"));
+        assertTrue(error.getMessage().contains("领域"));
+        assertEquals(1L, dao.count(ALL));
+        assertEquals("已修复", byKey(dao.list(ALL), "MATCH").get("issue_status"));
+        assertEquals(List.of(), dao.listIssueDomainTransfers(id));
+    }
+
+    @Test
     void generatesMissingIdsAndKeysIndependentlyAfterExistingAutoSequences() throws Exception {
         seedCurrentWithHistory("AUTO-000007", "AUTO-0731-000011", "legacy generated", "旧类型");
 

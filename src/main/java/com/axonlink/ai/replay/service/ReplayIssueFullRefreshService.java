@@ -3,6 +3,7 @@ package com.axonlink.ai.replay.service;
 import com.axonlink.ai.replay.dto.ReplayIssueFullRefreshResult;
 import com.axonlink.ai.replay.dto.ReplayIssueOperator;
 import com.axonlink.ai.replay.dto.ReplayIssueRow;
+import com.axonlink.ai.replay.dto.ReplayIssueStatus;
 import com.axonlink.ai.replay.persistence.ReplayIssueDao;
 import com.axonlink.ai.user.entity.SysUser;
 import com.axonlink.ai.user.persistence.SysUserDao;
@@ -92,6 +93,14 @@ public class ReplayIssueFullRefreshService {
                 } else {
                     persisted = withPlannedCompletionDate(withId(identified, existing.id()), existing.plannedCompletionDate());
                     beforeSnapshot = snapshot(existing);
+                    if (existing.issueStatus() == ReplayIssueStatus.FIXED && persisted.issueStatus() == ReplayIssueStatus.NEW) {
+                        if (!ReplayIssueDomainService.ALLOWED_DOMAINS.contains(persisted.groupName())) {
+                            throw new IllegalArgumentException("页签“" + persisted.sourceSheet() + "”第 "
+                                    + (persisted.rowOrder() + 1) + " 行已修复问题重新新建时，领域须填写"
+                                    + String.join("、", ReplayIssueDomainService.ALLOWED_DOMAINS) + "中的一个");
+                        }
+                        currentDao.restoreIssueDomainForNewCycle(existing.id(), persisted.groupName(), operationAt);
+                    }
                     currentDao.updateCurrent(persisted);
                     currentDao.updateCoverageRound(existing.id(), coverageRound);
                     operationType = "全量基础数据覆盖";

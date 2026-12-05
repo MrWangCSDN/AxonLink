@@ -334,20 +334,39 @@ public class ReplayIssueDao {
         jdbc.update("UPDATE dii_replay_issue SET issue_domain=? WHERE id=?", issueDomain, id);
     }
 
+    public void restoreIssueDomainForNewCycle(long issueId, String toDomain, LocalDateTime at) {
+        txTemplate.executeWithoutResult(status -> {
+            IssueDomainState previous = findIssueDomainStateForUpdate(issueId);
+            if (previous == null) throw new IllegalArgumentException("回放问题不存在");
+            updateIssueDomain(issueId, toDomain);
+            insertIssueDomainTransfer(issueId, previous.issueKey(), previous.issueDomain(), toDomain, ReplayIssueOperator.system(),
+                    at, true);
+        });
+    }
+
+    private static String currentDomainTransferCountSql(String issueIdSql) {
+        return "SELECT COUNT(*) FROM dii_replay_issue_domain_transfer dt WHERE dt.replay_issue_id=" + issueIdSql
+                + " AND dt.id >= COALESCE((SELECT MAX(c.id) FROM dii_replay_issue_domain_transfer c"
+                + " WHERE c.replay_issue_id=" + issueIdSql + " AND c.starts_new_cycle=1),0)";
+    }
+
     public long countIssueDomainTransfers(long issueId) {
-        Long count = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM dii_replay_issue_domain_transfer WHERE replay_issue_id=?", Long.class, issueId);
-        return count == null ? 0L : count;
+        return jdbc.queryForObject(currentDomainTransferCountSql("?"), Long.class, issueId, issueId);
     }
 
     public void insertIssueDomainTransfer(long issueId, String issueKey, String fromDomain, String toDomain,
                                           ReplayIssueOperator operator, LocalDateTime transferredAt) {
+        insertIssueDomainTransfer(issueId, issueKey, fromDomain, toDomain, operator, transferredAt, false);
+    }
+
+    private void insertIssueDomainTransfer(long issueId, String issueKey, String fromDomain, String toDomain,
+                                           ReplayIssueOperator operator, LocalDateTime transferredAt, boolean startsNewCycle) {
         jdbc.update("INSERT INTO dii_replay_issue_domain_transfer "
-                        + "(replay_issue_id,issue_key,from_domain,to_domain,operator_username,operator_real_name,transferred_at) "
-                        + "VALUES (?,?,?,?,?,?,?)",
+                        + "(replay_issue_id,issue_key,from_domain,to_domain,operator_username,operator_real_name,"
+                        + "transferred_at,starts_new_cycle) VALUES (?,?,?,?,?,?,?,?)",
                 issueId, issueKey, fromDomain, toDomain,
                 operator == null ? null : operator.username(), operator == null ? null : operator.realName(),
-                Timestamp.valueOf(transferredAt));
+                Timestamp.valueOf(transferredAt), startsNewCycle ? 1 : 0);
     }
 
     public List<ReplayIssueDomainTransferEntry> listIssueDomainTransfers(long issueId) {
@@ -647,7 +666,7 @@ public class ReplayIssueDao {
         StringBuilder sql = new StringBuilder("SELECT i.*, " + REVIEW_STATUS_DISPLAY_SQL + " AS review_status_display, "
                 + "tp.developer AS matched_developer, tp.bank_owner AS matched_bank_owner, "
                 + "tp.bank_owner_emp_nos AS matched_bank_owner_emp_nos, "
-                + "(SELECT COUNT(*) FROM dii_replay_issue_domain_transfer dt WHERE dt.replay_issue_id=i.id) AS issue_domain_transfer_count, "
+                + "(" + currentDomainTransferCountSql("i.id") + ") AS issue_domain_transfer_count, "
                 + "(SELECT COUNT(*) FROM dii_replay_issue_plan_date_change pc WHERE pc.replay_issue_id=i.id) AS planned_completion_date_change_count, "
                 + "EXISTS (SELECT 1 FROM dii_replay_issue_occurrence_batch wt_ob JOIN dii_replay_weekly_task_batch wt ON wt.batch_name=wt_ob.batch_name WHERE wt_ob.replay_issue_id=i.id) AS weekly_task, "
                 + "(SELECT GROUP_CONCAT(ob.batch_name ORDER BY ob.last_occurred_at DESC,ob.id DESC SEPARATOR '、') FROM dii_replay_issue_occurrence_batch ob "

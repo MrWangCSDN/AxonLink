@@ -2,6 +2,7 @@ package com.axonlink.ai.replay.service;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
 import com.axonlink.ai.replay.dto.ReplayIssueOperator;
+import com.axonlink.ai.replay.dto.ReplayIssueQuery;
 import com.axonlink.ai.replay.persistence.ReplayIssueDao;
 import com.axonlink.ai.user.persistence.SysUserDao;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,7 +53,7 @@ class ReplayIssueDomainServiceTest {
         dao = new ReplayIssueDao(jdbc);
         dao.replaceAll(List.of(ReplayIssueTestFixtures.row("公共组", false, 1, "6208", "domain")),
                 LocalDateTime.of(2026, 8, 31, 9, 0));
-        issueId = ((Number) dao.list(new com.axonlink.ai.replay.dto.ReplayIssueQuery(
+        issueId = ((Number) dao.list(new ReplayIssueQuery(
                 50, 0, null, null, null, null, null, null)).get(0).get("id")).longValue();
         service = new ReplayIssueDomainService(dao, new SysUserDao(jdbc), properties,
                 Clock.fixed(Instant.parse("2026-08-31T02:00:00Z"), ZoneId.of("Asia/Shanghai")));
@@ -114,6 +115,43 @@ class ReplayIssueDomainServiceTest {
         assertEquals("贷款组", fourth.issueDomain());
         assertEquals(4, fourth.transferCount());
         assertEquals(4, service.transfers(issueId).items().size());
+    }
+
+    @Test
+    void newCycleKeepsFullHistoryAndRestoresTwoOrdinaryTransfers() {
+        var publicEditor = new ReplayIssueOperator("public-editor", "公共编辑人");
+        var platformEditor = new ReplayIssueOperator("platform-editor", "平台编辑人");
+        var depositEditor = new ReplayIssueOperator("deposit-editor", "存款编辑人");
+        var migrationEditor = new ReplayIssueOperator("migration-editor", "迁移编辑人");
+        service.update(issueId, "平台组", publicEditor);
+        service.update(issueId, "存款组", platformEditor);
+        service.update(issueId, "迁移组", depositEditor);
+        // All changes have the same timestamp; their sequence is determined by the audit row id.
+        var at = LocalDateTime.of(2026, 8, 31, 10, 0);
+        dao.restoreIssueDomainForNewCycle(issueId, "公共组", at);
+
+        var history = service.transfers(issueId);
+        assertEquals(1, history.transferCount());
+        assertEquals(4, history.items().size());
+        var reset = history.items().get(0);
+        assertEquals("迁移组", reset.fromDomain());
+        assertEquals("公共组", reset.toDomain());
+        assertEquals("SYSTEM", reset.operatorUsername());
+        assertEquals("系统", reset.operatorRealName());
+        assertEquals(at, reset.transferredAt());
+        assertThrows(ReplayIssueDomainForbiddenException.class,
+                () -> service.update(issueId, "贷款组", migrationEditor));
+        assertEquals(2, service.update(issueId, "平台组", publicEditor).transferCount());
+        assertEquals(3, service.update(issueId, "迁移组", platformEditor).transferCount());
+        assertThrows(IllegalArgumentException.class, () -> service.update(issueId, "贷款组", migrationEditor));
+        assertEquals(4, service.update(issueId, "贷款组",
+                new ReplayIssueOperator("advanced-editor", "高级迁移编辑人")).transferCount());
+
+        dao.restoreIssueDomainForNewCycle(issueId, "公共组", at);
+        var query = new ReplayIssueQuery(50, 0, null, null, null, null, null, null);
+        assertEquals(1L, ((Number) dao.list(query).get(0).get("issue_domain_transfer_count")).longValue());
+        assertEquals(1, service.transfers(issueId).transferCount());
+        assertEquals(8, service.transfers(issueId).items().size());
     }
 
     @Test

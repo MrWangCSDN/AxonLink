@@ -12,6 +12,8 @@ import com.axonlink.ai.replay.dto.ReplayIssueReviewStatus;
 import com.axonlink.ai.replay.persistence.ReplayIssueDao;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.LocalDate;
@@ -99,6 +101,7 @@ class ReplayIssueMergeServiceTest {
         assertEquals("analysis", current.get("initial_analysis"));
         assertEquals("solution", current.get("final_solution"));
         assertEquals("alice", current.get("cooperation_person_username"));
+        assertEquals(List.of(), dao.listIssueDomainTransfers(((Number) current.get("id")).longValue()));
         assertEquals("2026-08-05", current.get("import_date").toString());
     }
 
@@ -441,6 +444,56 @@ class ReplayIssueMergeServiceTest {
         assertEquals(1L, dao.countHistory("REOPEN"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"RPT20260805-000000-0000", "DZ20260805-000000-0000"})
+    void fixedReappearanceRestoresGroupAndStartsNewTransferCountOnce(String batch) {
+        String key = "FIXED-DOMAIN";
+        ReplayIssueRow incoming = withBatch(row(key, "再次出现"), batch);
+        long id = dao.insertCurrent(lifecycle(incoming, ReplayIssueStatus.FIXED, "代码问题", "", "", null));
+        LocalDateTime oldTime = LocalDateTime.of(2026, 8, 1, 12, 0);
+        ReplayIssueOperator operator = new ReplayIssueOperator("alice", "经办人");
+        List<String> domains = List.of("贷款组", "结算组", "存款组", "平台组");
+        for (int i = 1; i < domains.size(); i++) {
+            dao.insertIssueDomainTransfer(id, key, domains.get(i - 1), domains.get(i), operator, oldTime.plusHours(i));
+        }
+        dao.jdbc().update("UPDATE dii_replay_issue SET group_name=?,issue_domain=?,defect_repair_date=? WHERE id=?",
+                "贷款组", "平台组", java.sql.Date.valueOf("2026-08-04"), id);
+        dao.upsertOccurrenceBatch(id, key, batch, oldTime, ReplayIssueStatus.OPEN);
+
+        merge.merge(workbook(incoming), LocalDate.of(2026, 8, 5), operator, "first");
+        merge.merge(workbook(incoming), LocalDate.of(2026, 8, 5), operator, "repeat");
+
+        Map<String, Object> current = dao.list(new ReplayIssueQuery(10, 0, null, null, null, null, null)).get(0);
+        assertEquals("新建", current.get("issue_status"));
+        assertEquals("公共组", current.get("issue_domain"));
+        assertNull(current.get("defect_repair_date"));
+        assertEquals(1L, ((Number) current.get("issue_domain_transfer_count")).longValue());
+        var transfers = dao.listIssueDomainTransfers(id);
+        assertEquals(4, transfers.size());
+        var reset = transfers.get(0);
+        assertEquals("平台组", reset.fromDomain());
+        assertEquals("公共组", reset.toDomain());
+        assertEquals("SYSTEM", reset.operatorUsername());
+        assertEquals("系统", reset.operatorRealName());
+        assertNotNull(reset.transferredAt());
+        assertEquals("alice", transfers.get(1).operatorUsername());
+    }
+
+    @Test
+    void legacyBlankDomainRecordsOldGroupBeforeRefreshingTheImportedGroup() {
+        String key = "FIXED-LEGACY";
+        long id = dao.insertCurrent(lifecycle(row(key, "旧记录"), ReplayIssueStatus.FIXED, "", "", "", null));
+        dao.jdbc().update("UPDATE dii_replay_issue SET group_name='贷款组',issue_domain=NULL WHERE id=?", id);
+
+        merge.merge(workbook(row(key, "再次出现")), LocalDate.of(2026, 8, 5), ReplayIssueOperator.system());
+
+        var transfers = dao.listIssueDomainTransfers(id);
+        assertEquals(1, transfers.size());
+        var reset = transfers.get(0);
+        assertEquals("贷款组", reset.fromDomain());
+        assertEquals("公共组", reset.toDomain());
+    }
+
     @Test
     void fixedReappearanceClearsManualFieldsAndKeepsTheClearInHistory() {
         ReplayIssueRow seed = lifecycle(row("FIXED-2", "old"), ReplayIssueStatus.FIXED, "代码问题", "a", "s", "alice");
@@ -460,7 +513,12 @@ class ReplayIssueMergeServiceTest {
         assertEquals("", current.get("remark"));
         org.junit.jupiter.api.Assertions.assertNull(current.get("cooperation_person_username"));
         org.junit.jupiter.api.Assertions.assertNull(current.get("defect_repair_date"));
-        var history = dao.findHistoryByIssueId(((Number) current.get("id")).longValue(), 10);
+        long id = ((Number) current.get("id")).longValue();
+        var transfers = dao.listIssueDomainTransfers(id);
+        assertEquals(1, transfers.size());
+        assertEquals("公共组", transfers.get(0).fromDomain());
+        assertEquals("公共组", transfers.get(0).toDomain());
+        var history = dao.findHistoryByIssueId(id, 10);
         assertEquals(1, history.size());
         assertEquals("已修复问题重新新建", history.get(0).operationType());
         assertTrue(history.get(0).afterSnapshot().contains("\"issueType\":\"\""));
@@ -486,6 +544,15 @@ class ReplayIssueMergeServiceTest {
         assertThrows(IllegalStateException.class, () -> new ReplayIssueMergeService(failingDao)
                 .merge(workbook(row("ROLLBACK", "new")), LocalDate.of(2026, 8, 5), ReplayIssueOperator.system()));
         assertEquals(0, failingDao.count(new com.axonlink.ai.replay.dto.ReplayIssueQuery(10, 0, null, null, null, null, null)));
+
+        String key = "ROLLBACK-FIXED";
+        long id = failingDao.insertCurrent(lifecycle(row(key, "之前"), ReplayIssueStatus.FIXED, "", "", "", null));
+        failingDao.updateIssueDomain(id, "平台组");
+        assertThrows(IllegalStateException.class, () -> new ReplayIssueMergeService(failingDao)
+                .merge(workbook(row(key, "复现")), LocalDate.of(2026, 8, 5), ReplayIssueOperator.system()));
+        assertEquals(ReplayIssueStatus.FIXED, failingDao.findCurrentByIssueKeyForUpdate(key).issueStatus());
+        assertEquals("平台组", failingDao.findIssueDomainStateForUpdate(id).issueDomain());
+        assertEquals(List.of(), failingDao.listIssueDomainTransfers(id));
     }
 
     private ReplayIssueExcelParser.ParsedWorkbook workbook(ReplayIssueRow... rows) {

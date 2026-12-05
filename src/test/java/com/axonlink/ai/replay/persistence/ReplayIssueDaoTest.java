@@ -20,6 +20,7 @@ import com.axonlink.ai.replay.dto.ReplayIssueStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.LocalDateTime;
@@ -192,6 +193,21 @@ class ReplayIssueDaoTest {
 
         Map<String, Object> transferred = dao.list(ALL).get(0);
         assertEquals(1L, ((Number) transferred.get("issue_domain_transfer_count")).longValue());
+    }
+
+    @Test
+    void failedNewCycleAuditRollsBackTheDomainChange() {
+        dao.replaceAll(List.of(ReplayIssueTestFixtures.row("公共组", false, 1, "6208", "domain")), IMPORTED_AT);
+        long id = ((Number) dao.list(ALL).get(0).get("id")).longValue();
+        dao.updateIssueDomain(id, "平台组");
+
+        // Simulate rejection by the audit table after updating the current domain.
+        jdbc.execute("ALTER TABLE dii_replay_issue_domain_transfer ADD CHECK (starts_new_cycle=0)");
+        assertThrows(DataIntegrityViolationException.class,
+                () -> dao.restoreIssueDomainForNewCycle(id, "公共组", IMPORTED_AT));
+
+        assertEquals("平台组", dao.findIssueDomainStateForUpdate(id).issueDomain());
+        assertEquals(0, dao.countIssueDomainTransfers(id));
     }
 
     @Test

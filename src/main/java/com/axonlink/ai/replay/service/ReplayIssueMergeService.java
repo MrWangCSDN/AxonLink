@@ -182,6 +182,7 @@ public class ReplayIssueMergeService {
                 ReplayIssueRow refreshed = refreshed(current, incoming, nextStatus,
                         resetImportDate ? effectiveDate : current.importDate());
                 if (status == ReplayIssueStatus.FIXED) {
+                    currentDao.restoreIssueDomainForNewCycle(current.id(), refreshed.groupName(), operationAt);
                     refreshed = clearFieldsForFixedReappearance(refreshed);
                 }
                 currentDao.updateCurrent(refreshed);
