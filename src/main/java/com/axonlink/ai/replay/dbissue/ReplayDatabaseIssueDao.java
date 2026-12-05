@@ -106,7 +106,37 @@ public class ReplayDatabaseIssueDao {
                      AND LOWER(snapshot.table_name)=LOWER(i.table_name))
                  ELSE %s END
             """;
-    private static final String VISIBLE_ISSUE_SQL="i.issue_status<>'不参与比对'";
+    private static final String LATEST_BATCH_JOIN = """
+             LEFT JOIN (SELECT batch_no FROM dii_replay_database_issue_batch
+                        ORDER BY batch_date DESC, imported_at DESC, batch_no DESC LIMIT 1) latest ON 1=1
+            """;
+    private static final String VISIBLE_ISSUE_SQL = """
+            i.issue_status<>'不参与比对'
+            AND (latest.batch_no IS NULL OR i.issue_status IN ('已修复','无需处理') OR %s)
+            """.formatted(batchMemberSql("latest.batch_no"));
+    // A later absence supersedes an earlier appearance in the same batch. Legacy rows may lack import history.
+    private static String batchMemberSql(String batchExpression) {
+        return """
+                COALESCE((SELECT CASE WHEN h.incoming_snapshot IS NULL THEN 0 ELSE 1 END
+                            FROM dii_replay_database_issue_history h
+                           WHERE h.issue_id=i.id AND h.batch_no=%s AND h.import_event=1
+                           ORDER BY h.operation_at DESC,h.id DESC LIMIT 1),
+                         CASE WHEN i.batch_no=%s THEN 1 ELSE 0 END)=1
+                """.formatted(batchExpression, batchExpression);
+    }
+
+    Set<Long> batchMemberIds(String batchNo) {
+        boolean registered = Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM dii_replay_database_issue_batch WHERE batch_no=?)",
+                Boolean.class, batchNo));
+        String sql = "SELECT i.id FROM dii_replay_database_issue i WHERE " + batchMemberSql("?");
+        if (registered) {
+            return new HashSet<>(jdbc.queryForList(sql, Long.class, batchNo, batchNo));
+        }
+        // New imports usually match no rows in the batch_no index. Older unregistered rows still use their history.
+        return new HashSet<>(jdbc.queryForList(sql + " AND i.batch_no=?", Long.class, batchNo, batchNo, batchNo));
+    }
+
     // Automatic repairs retain the last actual batch_no, so it also covers rows without import history.
     private static final String OCCURRENCES_SQL="SELECT issue_id AS issue_row_id,batch_no FROM dii_replay_database_issue_history WHERE import_event=1 AND incoming_snapshot IS NOT NULL UNION SELECT id AS issue_row_id,batch_no FROM dii_replay_database_issue";
     private record QueryWhere(String sql,List<Object> args) {}
@@ -276,6 +306,7 @@ public class ReplayDatabaseIssueDao {
         boolean bound = Boolean.TRUE.equals(hasBoundIssues);
         String source = bound ? ISSUE_SOURCE_SQL.formatted(FROZEN_SOURCE_SQL, unboundSource) : unboundSource;
         return " FROM dii_replay_database_issue i "
+                + LATEST_BATCH_JOIN
                 + (bound ? "LEFT JOIN dii_replay_database_issue_batch binding ON binding.batch_no=i.batch_no " : "")
                 + "LEFT JOIN dii_replay_database_table_person registration ON registration.table_name=LOWER("
                 + source + ")";

@@ -2,10 +2,14 @@ package com.axonlink.ai.replay.dbissue;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
 import com.axonlink.ai.replay.dto.ReplayIssueOperator;
+import com.axonlink.ai.replay.dbissue.report.ReplayDatabaseIssueReportDao;
+import com.axonlink.ai.replay.dbissue.report.ReplayDatabaseIssueReportService;
 import com.axonlink.ai.user.persistence.SysUserDao;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
@@ -250,6 +254,56 @@ class ReplayDatabaseIssueTest {
         service.importFile(file(true,"DB20261012-01",2,0,0),null,actor);
         assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history",Integer.class));
         assertEquals(2L,dao.findByIssueId("koba_off_sheet_acct").get("differenceCount"));
+    }
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void replacingTheSameBatchRemovesAbsentNoActionFieldsFromItsReport(boolean approve) {
+        var report = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc));
+        String batch = "DB20261012-01";
+        var original = file(true, batch, 0, 0, 2);
+        service.importFile(original, null, actor);
+        var row = dao.findByIssueId("koba_off_sheet_acct-dtl_sn");
+        long id = ((Number) row.get("id")).longValue();
+        row = service.update(id, Map.of("version", row.get("version"), "issueStatus", "无需处理",
+                "issueType", "设计差异问题", "remark", "保留备注"), actor);
+        if (approve) {
+            registerTechnologyOwner();
+            service.approve(id, Map.of("version", row.get("version"), "reason", "已核实"), actor);
+        }
+        var before = dao.find(id);
+        assertEquals(approve ? 0L : 1L, report.build(batch).total().issueCount());
+        var corrected = file(true, batch, 0, 0, 0);
+        service.importFile(corrected, null, actor);
+        service.importFile(corrected, null, actor);
+
+        var total = report.build(batch).total();
+        assertEquals(0L, total.issueCount());
+        assertEquals(0L, total.fieldDifferenceCount());
+        assertEquals(before, dao.find(id));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history "
+                + "WHERE issue_id=? AND batch_no=? AND import_event=1 AND incoming_snapshot IS NULL", Integer.class, id, batch));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history "
+                + "WHERE issue_id=? AND batch_no=? AND import_event=1 AND incoming_snapshot IS NOT NULL", Integer.class, id, batch));
+
+        service.importFile(original, null, actor);
+        assertEquals(2L, report.build(batch).total().fieldDifferenceCount());
+        assertEquals(before.get("reviewStatus"), dao.find(id).get("reviewStatus"));
+    }
+
+    @Test void replacingAWithoutHistoryLegacyBatchInvalidatesItsCurrentSnapshotFallback() {
+        String batch = "DB20261012-01";
+        service.importFile(file(true, batch, 0, 0, 2), null, actor);
+        var row = dao.findByIssueId("koba_off_sheet_acct-dtl_sn");
+        long id = ((Number) row.get("id")).longValue();
+        service.update(id, Map.of("version", row.get("version"), "issueStatus", "无需处理",
+                "issueType", "设计差异问题"), actor);
+        jdbc.update("DELETE FROM dii_replay_database_issue_history WHERE issue_id=? AND import_event=1", id);
+        jdbc.update("DELETE FROM dii_replay_database_issue_batch WHERE batch_no=?", batch);
+        service.importFile(file(true, batch, 0, 0, 0), null, actor);
+        var totals = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc)).build(batch).total();
+        assertEquals(0L, totals.issueCount());
+        assertEquals(0L, totals.fieldDifferenceCount());
+        assertEquals("无需处理", dao.find(id).get("issueStatus"));
     }
     @Test void zeroDifferenceTableStillRejectsAnEarlierBatch() {
         service.importFile(file(true,"DB20261013-01",0,0,0),null,actor);

@@ -41,12 +41,14 @@ public class ReplayDatabaseIssueService {
     }
     public Map<String,Object> importFile(MultipartFile file, String batchNo, ReplayIssueOperator actor,
                                          String releaseAt, String registrationVersionNo) {
-        requireActor(actor);var parsed=parser.parse(file,batchNo);String at=now();
+        requireActor(actor);var parsed=parser.parse(file,batchNo);
         LocalDateTime releaseTime=ReplayReleaseTime.resolve(releaseAt,parsed.batchDate());
         return dao.writing(()->{
+            String at = now();
             var registrationVersion = resolveRegistrationVersion(parsed.batchNo(), registrationVersionNo, parsed.tables());
             dao.checkTableDates(parsed.tables(),parsed.batchDate());
             var current=dao.current();
+            Set<Long> previousBatchMembers = dao.batchMemberIds(parsed.batchNo());
             var currentIdentities=dao.configurationIdentities(current.stream().map(ReplayDatabaseIssueDao.TableIdentity::of).toList());
             var incomingIdentities=dao.configurationIdentities(parsed.tables(),registrationVersion==null?null:registrationVersion.id());
             for(var row:current)if(parsed.tables().contains(text(row.get("tableName")))&&ReplayDatabaseIssueExcelParser.batchDate(text(row.get("batchNo"))).isAfter(parsed.batchDate()))throw new IllegalArgumentException("当前表已有更新批次，不允许倒序导入："+row.get("tableName"));
@@ -80,21 +82,40 @@ public class ReplayDatabaseIssueService {
                 if(before==null){dao.insert(after);created++;}else{dao.update(after);updated++;}
                 dao.history(before,after,raw,parsed.batchNo(),operation,at,actor.username(),actor.realName(),true);
             }
-            for(var before:current){
-                if(!incomingIds.contains(text(before.get("issueId")))&&parsed.tables().contains(text(before.get("tableName")))&&(REPAIRABLE.contains(text(before.get("issueStatus")))||text(before.get("issueStatus")).equals("已修复"))){
-                    var after=new LinkedHashMap<>(before);after.put("issueStatus","已修复");after.put("defectRepairDate",parsed.batchDate().toString());
-                    var meta=metadata.computeIfAbsent(text(before.get("tableName")), table -> dao.metadata(table,
-                            registrationVersion == null ? null : registrationVersion.id()));
-                    after.put("domain",meta.getOrDefault("domain",""));after.put("owner",meta.getOrDefault("owner",""));
-                    clearReview(after);dao.update(after);dao.history(before,after,null,parsed.batchNo(),"问题自动修复",at,actor.username(),actor.realName(),true);repaired++;
+            for (var before : current) {
+                if (incomingIds.contains(text(before.get("issueId")))) continue;
+                String table = text(before.get("tableName"));
+                if (parsed.tables().contains(table)) {
+                    String status = text(before.get("issueStatus"));
+                    if (REPAIRABLE.contains(status) || status.equals("已修复")) {
+                        var after = new LinkedHashMap<>(before);
+                        after.put("issueStatus", "已修复");
+                        after.put("defectRepairDate", parsed.batchDate().toString());
+                        var meta = metadata.computeIfAbsent(table, name -> dao.metadata(name,
+                                registrationVersion == null ? null : registrationVersion.id()));
+                        after.put("domain", meta.getOrDefault("domain", ""));
+                        after.put("owner", meta.getOrDefault("owner", ""));
+                        clearReview(after);
+                        dao.update(after);
+                        dao.history(before, after, null, parsed.batchNo(), "问题自动修复", at, actor.username(), actor.realName(), true);
+                        repaired++;
+                        continue;
+                    }
+                } else {
+                    var identity = currentIdentities.get(ReplayDatabaseIssueDao.TableIdentity.of(before));
+                    if (identity == null || !incomingSources.contains(identity.sourceTableName())) {
+                        var after = new LinkedHashMap<>(before);
+                        after.put("issueStatus", NOT_COMPARED);
+                        after.put("defectRepairDate", parsed.batchDate().toString());
+                        clearReview(after);
+                        dao.update(after);
+                        dao.history(before, after, null, parsed.batchNo(), "不参与比对", at, actor.username(), actor.realName(), true);
+                        continue;
+                    }
                 }
-            }
-            for(var before:current){
-                if(!parsed.tables().contains(text(before.get("tableName")))){
-                    var identity=currentIdentities.get(ReplayDatabaseIssueDao.TableIdentity.of(before));
-                    if(identity!=null&&incomingSources.contains(identity.sourceTableName()))continue;
-                    var after=new LinkedHashMap<>(before);after.put("issueStatus",NOT_COMPARED);after.put("defectRepairDate",parsed.batchDate().toString());clearReview(after);
-                    dao.update(after);dao.history(before,after,null,parsed.batchNo(),"不参与比对",at,actor.username(),actor.realName(),true);
+                // A replacement file can withdraw an earlier member while leaving its workflow state intact.
+                if (previousBatchMembers.contains(((Number) before.get("id")).longValue())) {
+                    dao.history(before, before, null, parsed.batchNo(), "同批覆盖未出现", at, actor.username(), actor.realName(), true);
                 }
             }
             dao.batch(parsed.batchNo(),text(file.getOriginalFilename()),at,actor.username(),actor.realName(),parsed.issues().size(),created,updated,repaired,

@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.hasItem;
@@ -65,6 +66,72 @@ class ReplayDatabaseIssueVisibilityTest {
         when(resolver.resolve(any())).thenReturn(new UserPrincipalResolver.Resolved("LDAP", "editor", null));
         mvc = MockMvcBuilders.standaloneSetup(new ReplayDatabaseIssueController(
                 dao, service, resolver, new DaoIndexAnalysisProperties())).build();
+    }
+
+    @Test
+    void batchMembershipUsesTheLastImportEventBeforeFallingBackToTheStoredBatch() {
+        String batch = "DB20261104-1";
+        String at = "2026-11-04 11:00:00";
+        var omitted = insert("omitted", "无需处理", "", 1, batch, "", "");
+        var legacy = insert("legacy", "已修复", "", 0, batch, "", "");
+        var advanced = insert("advanced", "不参与比对", "", 0, "DB20261105-1", "", "");
+        dao.history(null, omitted, omitted, batch, "导入新增", at, "editor", "编辑人", true);
+        dao.history(omitted, omitted, null, batch, "问题自动修复", at, "editor", "编辑人", true);
+        dao.history(null, advanced, advanced, batch, "导入新增", at, "editor", "编辑人", true);
+        dao.history(advanced, advanced, null, batch, "人工保存", at, "editor", "编辑人", false);
+
+        long legacyId = ((Number) legacy.get("id")).longValue();
+        long advancedId = ((Number) advanced.get("id")).longValue();
+        assertEquals(Set.of(), dao.batchMemberIds("DB20261106-1"));
+        assertEquals(Set.of(legacyId), dao.batchMemberIds(batch));
+        dao.batch(batch, "issues.xlsx", at, "editor", "编辑人", 3, 3, 0, 0);
+        assertEquals(Set.of(legacyId, advancedId), dao.batchMemberIds(batch));
+    }
+
+    @Test
+    void latestBatchAndTwoRetainedStatusesScopeListsFiltersAndExcelBeforePagination() throws Exception {
+        String old = "DB20261103-9";
+        String earlier = "DB20261104-2";
+        String latest = "DB20261104-1";
+        String at = "2026-11-04 11:00:00";
+        dao.batch(old, "issues.xlsx", "2026-11-06 10:00:00", "editor", "编辑人", 4, 4, 0, 0);
+        dao.batch(earlier, "issues.xlsx", "2026-11-04 10:00:00", "editor", "编辑人", 3, 3, 0, 0);
+        dao.batch(latest, "issues.xlsx", at, "editor", "编辑人", 2, 2, 0, 0);
+        var actual = insert("member", "打开", "", 1, latest, "成员领域", "成员负责人");
+        dao.history(null, actual, actual, latest, "导入新增", at, "editor", "编辑人", true);
+        insert("old_fixed", "已修复", "", 2, old, "已修复领域", "已修复负责人");
+        insert("old_no_action", "无需处理", "设计差异问题", 3, old, "无需处理领域", "无需处理负责人");
+        insert("legacy_member", "新建", "", 4, latest, "成员领域", "成员负责人");
+        insert("excluded_member", "不参与比对", "", 0, latest, "隐藏领域", "隐藏负责人");
+        int index = 0;
+        for (String status : List.of("新建", "打开", "重新打开", "延后修复", "修复待验证")) {
+            insert("absent_" + index++, status, "", 0, earlier, "隐藏领域", "隐藏负责人");
+        }
+        var omitted = insert("omitted_on_reimport", "打开", "", 0, latest, "隐藏领域", "隐藏负责人");
+        dao.history(null, omitted, omitted, latest, "导入新增", at, "editor", "编辑人", true);
+        dao.history(omitted, omitted, null, latest, "本批未出现", at, "editor", "编辑人", true);
+
+        mvc.perform(get(API).param("limit", "1").param("offset", "1").param("differenceCountOrder", "ASC"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(4))
+                .andExpect(jsonPath("$.data.items[0].issueId").value("old_fixed"));
+        mvc.perform(post(API).contentType("application/json").content("{\"issueStatuses\":[\"打开\"]}"))
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items[0].issueId").value("member"));
+        mvc.perform(get(API + "/filter-options").param("field", "domain"))
+                .andExpect(jsonPath("$.data.matchedIssueCount").value(4))
+                .andExpect(jsonPath("$.data.items[*].value", containsInAnyOrder("成员领域", "已修复领域", "无需处理领域")));
+        mvc.perform(post(API + "/filter-options").contentType("application/json").content("{\"field\":\"batchNo\"}"))
+                .andExpect(jsonPath("$.data.items[*].value", containsInAnyOrder(old, latest)));
+        mvc.perform(get(API + "/options"))
+                .andExpect(jsonPath("$.data.owners", not(hasItem("隐藏负责人"))))
+                .andExpect(jsonPath("$.data.batches", containsInAnyOrder(old, latest)));
+        mvc.perform(get(API).param("batchNos", old))
+                .andExpect(jsonPath("$.data.items[*].issueId", containsInAnyOrder("old_fixed", "old_no_action")));
+        assertEquals(List.of("member", "old_fixed", "old_no_action", "legacy_member"), exportedIssueIds(
+                mvc.perform(post(API + "/export").contentType("application/json").content("{\"differenceCountOrder\":\"ASC\"}"))
+                        .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray()));
+        mvc.perform(get(API + "/" + omitted.get("id") + "/tracking"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data[0].batchNo").value(latest));
     }
 
     @Test

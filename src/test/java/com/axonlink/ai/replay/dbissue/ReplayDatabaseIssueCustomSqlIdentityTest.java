@@ -2,6 +2,8 @@ package com.axonlink.ai.replay.dbissue;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
 import com.axonlink.ai.replay.dto.ReplayIssueOperator;
+import com.axonlink.ai.replay.dbissue.report.ReplayDatabaseIssueReportDao;
+import com.axonlink.ai.replay.dbissue.report.ReplayDatabaseIssueReportService;
 import com.axonlink.ai.replay.persistence.ReplayIssueDao;
 import com.axonlink.ai.replay.persistence.ReplayTransactionPersonDao;
 import com.axonlink.ai.replay.service.ReplayIssuePlanDateProperties;
@@ -105,6 +107,16 @@ class ReplayDatabaseIssueCustomSqlIdentityTest {
         assertEquals("", after.get("defectRepairDate"));
         assertEquals(FIRST_BATCH, jdbc.queryForObject("SELECT batch_no FROM dii_replay_database_issue_table_state WHERE table_name=?", String.class, CODE));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history WHERE issue_id=? AND batch_no=?", Integer.class, before.get("id"), SECOND_BATCH));
+
+        var report = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc));
+        assertEquals(2, report.build(FIRST_BATCH).total().comparedTableCount());
+        issues.importFile(aliasFileForBatch(FIRST_BATCH, "source_a"), null, actor("dev_a"), null, "v1");
+        assertEquals(1, report.build(FIRST_BATCH).total().comparedTableCount());
+        assertEquals(1, report.build(FIRST_BATCH).total().fieldDifferenceCount());
+        assertEquals(before, dao.findByIssueId(CODE));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_history "
+                + "WHERE issue_id=? AND batch_no=? AND import_event=1 AND incoming_snapshot IS NULL",
+                Integer.class, before.get("id"), FIRST_BATCH));
     }
 
     @Test
