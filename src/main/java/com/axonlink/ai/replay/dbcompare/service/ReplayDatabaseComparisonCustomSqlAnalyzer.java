@@ -113,10 +113,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     public ReplayDbCompareSqlAnalysis analyze(String sql) {
-        return inspect(sql, false).analysis();
+        return inspect(sql, false, List.of()).analysis();
     }
 
-    private Inspection inspect(String sql, boolean directProjectionKeys) {
+    private Inspection inspect(String sql, boolean directProjectionKeys, List<String> preferredKeys) {
         ParsedSql parsed = parseSql(sql);
         String schema = properties.getBaseSchema();
         if (schema == null || !SCHEMA.matcher(schema.trim()).matches()) {
@@ -142,7 +142,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed, outerMetadata), source.keyOptions()) : null;
             var availableKeys = projections == null
                     ? ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions())
-                    : projections.availableKeys(columns);
+                    : projections.availableKeys(columns, preferredKeys);
             if (availableKeys.isEmpty()) {
                 if (parsed.containsJoin()) {
                     throw new IllegalArgumentException("结果字段未直接包含外层 FROM 首表 " + source.tableName()
@@ -191,7 +191,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
 
     private Inspection analyzeSide(String sql, String side) {
         try {
-            return inspect(sql, true);
+            return inspect(sql, true, List.of());
         } catch (IllegalArgumentException exception) {
             throw new IllegalArgumentException(side + " SQL：" + exception.getMessage(), exception);
         } catch (ReplayBaseDatabaseUnavailableException exception) {
@@ -243,7 +243,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         if (!selected.containsAll(keys)) {
             throw new IllegalArgumentException("结果比对键必须包含在所选比对字段中");
         }
-        var queries = targetSql == null ? AnalyzedQueries.shared(analyze(sql)) : analyzePair(sql, targetSql, keys);
+        var queries = targetSql == null ? AnalyzedQueries.shared(inspect(sql, false, keys).analysis())
+                : analyzePair(sql, targetSql, keys);
         if (!ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(queries.keyOptions(), keys)) {
             throw new IllegalArgumentException(queries.target() == null ? "结果比对键必须选择来源表一组完整主键或唯一索引字段"
                     : "所选结果比对键 " + keys + " 必须是两侧同名、类型兼容的一组完整主键或唯一索引字段");

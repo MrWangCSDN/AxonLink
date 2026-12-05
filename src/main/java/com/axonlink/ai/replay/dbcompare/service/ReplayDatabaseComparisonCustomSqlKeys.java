@@ -145,12 +145,14 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                     .sorted(Comparator.comparing(key -> !"PRIMARY_KEY".equals(key.indexType()))).toList();
         }
 
-        List<ReplayBaseKeyOption> availableKeys(List<ReplayDbCompareSqlColumn> columns) {
+        List<ReplayBaseKeyOption> availableKeys(List<ReplayDbCompareSqlColumn> columns, List<String> preferred) {
             Map<String, String> labelByPhysical = new LinkedHashMap<>();
             for (var column : columns) {
                 String label = column.columnName();
                 String physical = physicalByResult.get(label);
-                if (physical != null) labelByPhysical.putIfAbsent(physical, label);
+                if (physical == null) continue;
+                if (preferred.contains(label)) labelByPhysical.put(physical, label);
+                else labelByPhysical.putIfAbsent(physical, label);
             }
             return indexes.stream().filter(key -> labelByPhysical.keySet().containsAll(key.columnNames()))
                     .map(key -> new ReplayBaseKeyOption(key.indexName(), key.indexType(),

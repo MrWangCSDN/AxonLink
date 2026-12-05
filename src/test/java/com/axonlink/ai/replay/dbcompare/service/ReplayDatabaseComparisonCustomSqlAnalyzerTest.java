@@ -621,6 +621,17 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
+    void preservesTheConfiguredAliasOfARepeatedMainKeyProjection() throws Exception {
+        joinedMetadata("detail_label", "text");
+        columns("other_id", "record_id", "detail_label");
+        String sql = "select a.tenant_id as other_id, a.tenant_id as record_id, d.detail_label "
+                + "from acct_master a join details d on a.tenant_id=d.account_id";
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("other_id");
+        var result = analyzer.prepare(sql, List.of("record_id", "detail_label"), List.of("record_id"), null);
+        assertThat(result.comparisonKey().columnNames()).containsExactly("record_id");
+    }
+
+    @Test
     void usesOnlyTheFirstOuterOccurrenceForJoinedKeysIncludingSelfJoins() throws Exception {
         columns("compare_id", "parent_value");
         var sql = "select a.tenant_id as compare_id, p.amount as parent_value "
