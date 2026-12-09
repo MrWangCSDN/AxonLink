@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS dii_replay_one_side_error_code_ignore (
     created_at DATETIME(6) NOT NULL,
     updated_at DATETIME(6) NOT NULL,
     PRIMARY KEY (id),
-    UNIQUE KEY uk_replay_one_side_error_category_owner_code (category, ownership, error_code),
+    UNIQUE KEY uk_replay_one_side_error_category_owner_service_code (category, ownership, service_code, error_code),
     KEY idx_replay_one_side_error_review (category, ownership, review_status, created_at, id),
     KEY idx_replay_one_side_error_service (service_code)
 );

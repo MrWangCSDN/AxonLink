@@ -81,7 +81,7 @@ public class ReplayOneSideErrorCodeIgnoreService {
         try {
             return enrich(dao.createAll(serviceCode, category, ownership, codes, reason, operator), operator);
         } catch (DuplicateKeyException exception) {
-            throw new ReplayConfigConflictException("该领域和归属下忽略错误码已存在，整批未写入");
+            throw new ReplayConfigConflictException("领域、归属、服务码、错误码四项组合重复，整批未写入");
         }
     }
 
@@ -102,7 +102,7 @@ public class ReplayOneSideErrorCodeIgnoreService {
         try {
             return enrich(dao.update(current, serviceCode, category, ownership, code, reason, operator), operator);
         } catch (DuplicateKeyException exception) {
-            throw new ReplayConfigConflictException("该领域和归属下忽略错误码已存在");
+            throw new ReplayConfigConflictException("领域、归属、服务码、错误码四项组合已存在");
         }
     }
 

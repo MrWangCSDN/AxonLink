@@ -75,12 +75,15 @@ public class ReplayOneSideErrorCodeIgnoreDao {
         LocalDateTime now = LocalDateTime.now();
         return tx.execute(status -> {
             String placeholders = String.join(",", Collections.nCopies(codes.size(), "?"));
-            List<Object> args = new ArrayList<>(List.of(category, ownership));
+            List<Object> args = new ArrayList<>(List.of(category, ownership, serviceCode));
             args.addAll(codes);
             List<String> conflicts = jdbc.queryForList(
-                    "SELECT error_code FROM dii_replay_one_side_error_code_ignore WHERE category=? AND ownership=? AND error_code IN ("
+                    "SELECT error_code FROM dii_replay_one_side_error_code_ignore WHERE category=? AND ownership=? AND service_code=? AND error_code IN ("
                             + placeholders + ")", String.class, args.toArray());
-            if (!conflicts.isEmpty()) throw new ReplayConfigConflictException("单边失败错误码已存在：" + String.join(",", conflicts));
+            if (!conflicts.isEmpty()) {
+                throw new ReplayConfigConflictException("领域、归属、服务码、错误码四项组合已存在："
+                        + String.join(",", conflicts));
+            }
             List<ReplayOneSideErrorCodeIgnoreRow> created = new ArrayList<>();
             for (String code : codes) {
                 long id = insert(serviceCode, category, ownership, code, reason, now);

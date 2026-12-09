@@ -208,7 +208,7 @@ public final class ReplayConfigTestFixtures {
                 + "category VARCHAR(16) NOT NULL,ownership VARCHAR(16) NOT NULL,"
                 + "error_code VARCHAR(512) NOT NULL,ignore_reason VARCHAR(512),"
                 + "review_status TINYINT NOT NULL DEFAULT 0,created_at DATETIME NOT NULL,"
-                + "updated_at DATETIME NOT NULL,UNIQUE (category, ownership, error_code))");
+                + "updated_at DATETIME NOT NULL,UNIQUE (category, ownership, service_code, error_code))");
         jdbc.execute("CREATE TABLE dii_replay_one_side_error_code_ignore_operation ("
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY,config_id BIGINT NOT NULL,"
                 + "operation_type VARCHAR(16) NOT NULL,service_code VARCHAR(192),category VARCHAR(16),"
