@@ -1,6 +1,8 @@
 package com.axonlink.ai.daoindex.sqlinspect.service;
 
+import com.axonlink.ai.daoindex.sqlinspect.analyzer.SqlPredicateAnalyzer;
 import com.axonlink.ai.daoindex.sqlinspect.persistence.DiiSlowSqlDao;
+import com.axonlink.ai.daoindex.sqlinspect.slowsql.SlowSqlParser;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -25,6 +27,7 @@ import java.util.Set;
 public class SlowSqlAiReportService {
     private final JdbcTemplate jdbc;
     private final DiiSlowSqlDao observations;
+    private final SqlPredicateAnalyzer sqlAnalyzer = new SqlPredicateAnalyzer();
     private final TransactionTemplate writes;
     private final TransactionTemplate reads;
 
@@ -194,6 +197,7 @@ public class SlowSqlAiReportService {
                            s.exec_count AS "execCount", s.source_location AS "sourceLocation",
                            s.repeat_rounds AS "repeatRounds", s.imported_at AS "importedAt"
                     """ + scope + " ORDER BY s.max_time_cost_ms DESC,s.id LIMIT ? OFFSET ?", args.toArray());
+            items.forEach(this::addCardMetadata);
             return Map.of("summary", summary, "total", summary.get("total"), "items", items,
                     "page", page, "size", size);
         });
@@ -255,6 +259,9 @@ public class SlowSqlAiReportService {
             var items = jdbc.queryForList("SELECT " + RUN_COLUMNS + "," + TARGET_COLUMNS + TARGET_FROM + scope
                     + " ORDER BY r.round_name DESC,t.max_time_ms DESC,t.id LIMIT ? OFFSET ?", args.toArray());
             items.forEach(SlowSqlAiReportService::labelVersion);
+            if (weekStart == null && round != null && !round.isBlank()) {
+                items.forEach(this::addCardMetadata);
+            }
             Map<String, Object> report = new LinkedHashMap<>();
             report.put("weekStart", week);
             report.put("rounds", rounds);
@@ -284,6 +291,17 @@ public class SlowSqlAiReportService {
             filters += observations.listFrequencyFilter(alias, args);
         }
         return filters;
+    }
+
+    private void addCardMetadata(Map<String, Object> row) {
+        var sql = sqlAnalyzer.analyze((String) row.get("abstractSql"));
+        row.put("sqlKind", switch (sql.kind) {
+            case INSERT_VALUES, INSERT_SELECT -> "INSERT";
+            default -> sql.kind.name();
+        });
+        row.put("tableNames", List.copyOf(sql.predicatesByTable.keySet()));
+        String location = SlowSqlParser.normalizeLocation((String) row.get("sourceLocation"));
+        row.put("sourceKind", location.isEmpty() ? null : SlowSqlParser.locationKindOf(location).name());
     }
 
     private static Map<String, Object> labelVersion(Map<String, Object> row) {
