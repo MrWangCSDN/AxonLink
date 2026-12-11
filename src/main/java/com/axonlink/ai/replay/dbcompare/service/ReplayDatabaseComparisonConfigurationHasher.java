@@ -1,5 +1,6 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
+import com.axonlink.ai.replay.dbcompare.dto.BdTssOverrides;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
 import org.springframework.stereotype.Component;
@@ -48,6 +49,10 @@ public class ReplayDatabaseComparisonConfigurationHasher {
             putInt(digest, registration.partitionNum());
             putInt(digest, registration.sampleLimit());
             putInt(digest, registration.maxPartitionNum());
+            if (registration.bdTssOverrides() != null) {
+                putString(digest, "BD_TSS_OVERRIDES_V1");
+                putString(digest, BdTssOverrides.encode(registration.bdTssOverrides()));
+            }
             if (registration.comparisonKey() != null) {
                 putString(digest, ReplayDatabaseComparisonKeys.encode(registration.comparisonKey()));
             }

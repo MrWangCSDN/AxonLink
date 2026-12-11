@@ -57,7 +57,8 @@ class ReplayDatabaseComparisonConfigurationsMysqlTest {
                 new ClassPathResource("db/daoindex/V81__replay_db_compare_comparison_key.sql"),
                 new ClassPathResource("db/daoindex/V91__replay_db_compare_custom_sql.sql"),
                 new ClassPathResource("db/daoindex/V96__replay_db_compare_max_partition_num.sql"),
-                new ClassPathResource("db/daoindex/V99__replay_db_compare_configuration_identity.sql"))
+                new ClassPathResource("db/daoindex/V99__replay_db_compare_configuration_identity.sql"),
+                new ClassPathResource("db/daoindex/V106__replay_db_compare_bd_tss_overrides.sql"))
                 .execute(source);
         dao = new ReplayDatabaseComparisonDao(jdbc);
     }

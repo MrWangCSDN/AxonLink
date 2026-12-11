@@ -3,6 +3,7 @@ package com.axonlink.ai.replay.dbcompare.dto;
 import java.time.LocalDate;
 import java.util.List;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 public record ReplayDbCompareVersionTableItem(
         long sourceRegistrationId,
@@ -28,7 +29,22 @@ public record ReplayDbCompareVersionTableItem(
         ReplayDbCompareKeySelection comparisonKey,
         ReplayDbCompareCustomSql customSql,
         int maxPartitionNum,
-        @com.fasterxml.jackson.annotation.JsonIgnore ReplayDbCompareConfigurationIdentity configurationIdentity) {
+        @com.fasterxml.jackson.annotation.JsonIgnore ReplayDbCompareConfigurationIdentity configurationIdentity,
+        @JsonInclude(JsonInclude.Include.NON_NULL) BdTssOverrides bdTssOverrides) {
+    public ReplayDbCompareVersionTableItem(
+            long sourceRegistrationId, long sourceRegistrationVersion, String schemaName, String tableName,
+            String tableComment, String domainName, String reviserEmpNo, String reviserUsername, String reviserName,
+            String groupOwnerEmpNo, String groupOwnerUsername, String groupOwnerName,
+            ReplayDbCompareConditionTree whereCondition, String whereSql, Long compareLimit, LocalDate registeredDate,
+            int fieldCount, List<ReplayDbCompareVersionField> fields, int partitionNum, int sampleLimit,
+            ReplayDbCompareKeySelection comparisonKey, ReplayDbCompareCustomSql customSql, int maxPartitionNum,
+            ReplayDbCompareConfigurationIdentity configurationIdentity) {
+        this(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
+                reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
+                whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, null);
+    }
+
     public ReplayDbCompareVersionTableItem(
         long sourceRegistrationId,
         long sourceRegistrationVersion,
@@ -53,7 +69,7 @@ public record ReplayDbCompareVersionTableItem(
         ReplayDbCompareKeySelection comparisonKey,
         ReplayDbCompareCustomSql customSql,
         int maxPartitionNum) {
-        this(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, null);
+        this(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, null, null);
     }
 
 
@@ -140,7 +156,7 @@ public record ReplayDbCompareVersionTableItem(
                 sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
                 reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
                 whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareVersionTableItem(
@@ -171,7 +187,7 @@ public record ReplayDbCompareVersionTableItem(
                 sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
                 reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
                 whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareVersionTableItem(
@@ -203,7 +219,7 @@ public record ReplayDbCompareVersionTableItem(
                 sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
                 reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
                 whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareVersionTableItem {
@@ -238,7 +254,7 @@ public record ReplayDbCompareVersionTableItem(
                 sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
                 reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
                 whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     @JsonProperty("registrationType")
@@ -257,7 +273,7 @@ public record ReplayDbCompareVersionTableItem(
     }
 
     public ReplayDbCompareVersionTableItem withMaxPartitionNum(int maxPartitionNum) {
-        return new ReplayDbCompareVersionTableItem(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+        return new ReplayDbCompareVersionTableItem(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     @JsonProperty("configurationName")
@@ -267,6 +283,14 @@ public record ReplayDbCompareVersionTableItem(
     }
 
     public ReplayDbCompareVersionTableItem withConfigurationIdentity(ReplayDbCompareConfigurationIdentity identity) {
-        return new ReplayDbCompareVersionTableItem(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, identity);
+        return new ReplayDbCompareVersionTableItem(sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName, whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, identity, bdTssOverrides);
+    }
+
+    public ReplayDbCompareVersionTableItem withBdTssOverrides(BdTssOverrides overrides) {
+        return new ReplayDbCompareVersionTableItem(
+                sourceRegistrationId, sourceRegistrationVersion, schemaName, tableName, tableComment, domainName,
+                reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerUsername, groupOwnerName,
+                whereCondition, whereSql, compareLimit, registeredDate, fieldCount, fields, partitionNum, sampleLimit,
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, overrides);
     }
 }

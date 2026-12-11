@@ -11,6 +11,7 @@ public final class ReplayDbCompareMultiConfigurationFixture {
     public static void install(JdbcTemplate jdbc) {
         for (String table : new String[]{"dii_replay_db_compare_registration", "dii_replay_db_compare_version_table"}) {
             if (!exists(jdbc, table, null)) continue;
+            if (!exists(jdbc, table, "bd_tss_overrides")) jdbc.execute("ALTER TABLE " + table + " ADD COLUMN bd_tss_overrides LONGTEXT NULL");
             if (!exists(jdbc, table, "source_table_name")) jdbc.execute("ALTER TABLE " + table + " ADD COLUMN source_table_name VARCHAR(256)");
             if (!exists(jdbc, table, "configuration_name")) jdbc.execute("ALTER TABLE " + table + " ADD COLUMN configuration_name VARCHAR(200) NOT NULL DEFAULT ''");
         }

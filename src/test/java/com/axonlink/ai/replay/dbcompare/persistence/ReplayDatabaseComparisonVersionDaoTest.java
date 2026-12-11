@@ -1,6 +1,9 @@
 package com.axonlink.ai.replay.dbcompare.persistence;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssProjection;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssOverrides;
+import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonConfigScriptGenerator;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
@@ -57,6 +60,59 @@ class ReplayDatabaseComparisonVersionDaoTest {
         com.axonlink.ai.replay.dbcompare.ReplayDbCompareMultiConfigurationFixture.install(jdbc);
         dao = new ReplayDatabaseComparisonVersionDao(jdbc);
         now = LocalDateTime.of(2026, 9, 14, 15, 30, 0);
+    }
+
+    @Test
+    void freezesBdSqlAndFieldRulesWithEachVersion() {
+        var registrations = new ReplayDatabaseComparisonDao(jdbc);
+        var seed = registration(1L, 1L, "acct", "账户", "存款组", "100", "张三",
+                List.of(field("id", "编号", 1, true, 1), field("balance", "余额", 2, false, 2)))
+                .withPartitionNum(8);
+        long id = registrations.insertRegistration(seed);
+        var stored = registrations.findByIdIncludingDeleted(id);
+        assertEquals(1, ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(stored));
+        var nativeProjection = ReplayDatabaseComparisonConfigScriptGenerator.nativeTssProjection(stored);
+        var changed = new BdTssProjection(nativeProjection.origSql(), "(select balance,id from acct_target) dest",
+                List.of(new BdTssProjection.Field("id", "1", null, null, 2L, true),
+                        new BdTssProjection.Field("balance", "2", "回补备注", 2L, null, false)));
+        registrations.saveBdTssProjection(id, stored.version(), nativeProjection, changed, 8);
+        var edited = registrations.findByIdIncludingDeleted(id);
+        assertEquals(changed, ReplayDatabaseComparisonConfigScriptGenerator.tssProjection(edited));
+        assertEquals(8, ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(edited));
+        assertEquals(4, ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(edited.withPartitionNum(4)));
+        long version = dao.insertVersion("bd-version", "b".repeat(64), 1, 2, "100", "张三", now);
+        long table = dao.insertVersionTable(version, edited);
+        dao.insertVersionFields(table, edited.fields());
+        registrations.saveBdTssProjection(id, stored.version(), nativeProjection, nativeProjection, 1);
+
+        var snapshot = dao.findCompleteSnapshot(version).get(0);
+        var script = new String(new ReplayDatabaseComparisonConfigScriptGenerator()
+                .generateNew("bd-version", List.of(snapshot)).sqlContent(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(script.contains("'id','1',NULL,NULL,'2','1'"));
+        assertTrue(script.contains("'balance','2','回补备注','2',NULL,'0'"));
+        assertTrue(script.contains("(select balance,id from acct_target) dest"));
+        assertTrue(script.contains(",8,'HASH'"));
+        assertEquals(snapshot.bdTssOverrides(), dao.searchVersion("bd-version",
+                ReplayDbCompareVersionQuery.empty(0, 20)).items().get(0).bdTssOverrides());
+        var reverted = registrations.findByIdIncludingDeleted(id);
+        assertNull(reverted.bdTssOverrides());
+        assertEquals(nativeProjection, ReplayDatabaseComparisonConfigScriptGenerator.tssProjection(reverted));
+    }
+
+    @Test
+    void keepsLaterAxonQueryEditsWhenGeneratingWithBackfilledFieldTypes() {
+        var original = new BdTssProjection("a", "b", List.of(
+                new BdTssProjection.Field("amount", "1", "金额", 1L, 1L, false)));
+        var desired = new BdTssProjection("old_a", "b", List.of(
+                new BdTssProjection.Field("amount", "2", "回补备注", 1L, 2L, false)));
+        assertNull(BdTssOverrides.between(original, original, 1));
+        var overrides = BdTssOverrides.between(original, desired, 1);
+        var newNative = new BdTssProjection("new_a", "new_b", List.of(
+                new BdTssProjection.Field("amount", "1", "更新的备注", 2L, 2L, false)));
+        var updated = overrides.apply(newNative);
+        assertEquals("new_a", updated.origSql());
+        assertEquals("new_b", updated.destSql());
+        assertEquals(new BdTssProjection.Field("amount", "2", "更新的备注", 2L, 2L, false), updated.fields().get(0));
     }
 
     @Test

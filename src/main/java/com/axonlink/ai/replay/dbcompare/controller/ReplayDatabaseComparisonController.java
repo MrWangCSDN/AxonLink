@@ -67,6 +67,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult;
+import com.axonlink.ai.replay.dbcompare.service.BdTssBackfillScript;
 import org.springframework.web.util.UriUtils;
 
 import java.nio.charset.StandardCharsets;
@@ -292,6 +294,12 @@ public class ReplayDatabaseComparisonController {
             @RequestBody ReplayDbCompareReregisterRequest body,
             HttpServletRequest request) {
         return ResponseEntity.ok(R.ok(service.reregister(id, body, requireRegistrationOperator(request))));
+    }
+
+    @PostMapping(value = "/bd-backfill", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public R<BdTssBackfillResult> backfillBd(@RequestPart("file") MultipartFile file, HttpServletRequest request) {
+        ReplayIssueOperator operator = requireRegistrationOperator(request);
+        return R.ok(service.backfillBd(BdTssBackfillScript.read(file), operator));
     }
 
     @PostMapping(value = "/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)

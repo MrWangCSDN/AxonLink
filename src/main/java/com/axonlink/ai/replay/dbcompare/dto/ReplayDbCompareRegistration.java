@@ -4,6 +4,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 
 public record ReplayDbCompareRegistration(
@@ -40,7 +41,25 @@ public record ReplayDbCompareRegistration(
         ReplayDbCompareKeySelection comparisonKey,
         ReplayDbCompareCustomSql customSql,
         int maxPartitionNum,
-        @com.fasterxml.jackson.annotation.JsonIgnore ReplayDbCompareConfigurationIdentity configurationIdentity) {
+        @com.fasterxml.jackson.annotation.JsonIgnore ReplayDbCompareConfigurationIdentity configurationIdentity,
+        @JsonInclude(JsonInclude.Include.NON_NULL) BdTssOverrides bdTssOverrides) {
+    public ReplayDbCompareRegistration(
+            Long id, String schemaName, String tableName, String tableComment, String domainName,
+            String reviserEmpNo, String reviserUsername, String reviserName, String groupOwnerEmpNo,
+            String groupOwnerName, LocalDate registeredDate, boolean deleted, String deletedReason,
+            String deletedBy, LocalDateTime deletedAt, long version, String createdBy, String createdName,
+            LocalDateTime createdAt, String updatedBy, String updatedName, LocalDateTime updatedAt,
+            List<ReplayDbCompareField> fields, ReplayDbCompareConditionTree whereCondition, Long compareLimit,
+            List<String> orderingPrimaryKeyNames, String compiledWhereSql, ReplayDbCompareMetadataValidation metadataValidation,
+            int partitionNum, int sampleLimit, ReplayDbCompareKeySelection comparisonKey, ReplayDbCompareCustomSql customSql,
+            int maxPartitionNum, ReplayDbCompareConfigurationIdentity configurationIdentity) {
+        this(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName,
+                groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt,
+                version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
+                compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, null);
+    }
+
     public ReplayDbCompareRegistration(
         Long id,
         String schemaName,
@@ -75,7 +94,7 @@ public record ReplayDbCompareRegistration(
         ReplayDbCompareKeySelection comparisonKey,
         ReplayDbCompareCustomSql customSql,
         int maxPartitionNum) {
-        this(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, null);
+        this(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, null, null);
     }
 
 
@@ -194,7 +213,7 @@ public record ReplayDbCompareRegistration(
                 groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version,
                 createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
                 compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareRegistration(
@@ -236,7 +255,7 @@ public record ReplayDbCompareRegistration(
                 groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version,
                 createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
                 compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareRegistration(
@@ -280,7 +299,7 @@ public record ReplayDbCompareRegistration(
                 groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version,
                 createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
                 compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     public ReplayDbCompareRegistration {
@@ -386,7 +405,7 @@ public record ReplayDbCompareRegistration(
                 groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version,
                 createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
                 compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
-                comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     @JsonProperty("registrationType")
@@ -405,7 +424,7 @@ public record ReplayDbCompareRegistration(
     }
 
     public ReplayDbCompareRegistration withMaxPartitionNum(int maxPartitionNum) {
-        return new ReplayDbCompareRegistration(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum).withConfigurationIdentity(configurationIdentity);
+        return new ReplayDbCompareRegistration(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 
     @JsonProperty("configurationName")
@@ -415,10 +434,19 @@ public record ReplayDbCompareRegistration(
     }
 
     public ReplayDbCompareRegistration withConfigurationIdentity(ReplayDbCompareConfigurationIdentity identity) {
-        return new ReplayDbCompareRegistration(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, identity);
+        return new ReplayDbCompareRegistration(id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, identity, bdTssOverrides);
+    }
+
+    public ReplayDbCompareRegistration withBdTssOverrides(BdTssOverrides overrides) {
+        return new ReplayDbCompareRegistration(
+                id, schemaName, tableName, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName,
+                groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt,
+                version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition,
+                compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit,
+                comparisonKey, customSql, maxPartitionNum, configurationIdentity, overrides);
     }
 
     public ReplayDbCompareRegistration withComparisonCode(String code) {
-        return new ReplayDbCompareRegistration(id, schemaName, code, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, configurationIdentity);
+        return new ReplayDbCompareRegistration(id, schemaName, code, tableComment, domainName, reviserEmpNo, reviserUsername, reviserName, groupOwnerEmpNo, groupOwnerName, registeredDate, deleted, deletedReason, deletedBy, deletedAt, version, createdBy, createdName, createdAt, updatedBy, updatedName, updatedAt, fields, whereCondition, compareLimit, orderingPrimaryKeyNames, compiledWhereSql, metadataValidation, partitionNum, sampleLimit, comparisonKey, customSql, maxPartitionNum, configurationIdentity, bdTssOverrides);
     }
 }

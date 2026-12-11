@@ -1,6 +1,9 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
+import com.axonlink.ai.replay.dbcompare.dto.BdTssOverrides;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssProjection;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConfigScriptValidationError;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSampleLimit;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionField;
@@ -101,11 +104,13 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                         String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(ReplayDbCompareVersionTableItem::tableName));
         int fieldCount = tables.stream().mapToInt(table -> table.fields().size()).sum();
+        List<BdTssProjection> projections = tables.stream()
+                .map(ReplayDatabaseComparisonConfigScriptGenerator::effectiveProjection).toList();
         try (ScriptOutput output = new ScriptOutput()) {
             writePreamble(output, newTarget, configurationMetadata);
             writeConfigurationRows(output, tables, newTarget, maxPartitionNums, configurationMetadata);
-            writeFieldRows(output, tables, newTarget, maxPartitionNums!=null);
-            writeTableSqlRows(output, tables, newTarget, maxPartitionNums!=null);
+            writeFieldRows(output, projections, newTarget, maxPartitionNums!=null);
+            writeTableSqlRows(output, projections, newTarget, maxPartitionNums!=null);
             output.write("COMMIT;\n\n");
             output.write("-- Version: " + versionNo + "\n");
             output.write("-- Tables: " + tables.size() + "\n");
@@ -318,7 +323,7 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                             + "," + quote(DOMAIN_MODULES.get(table.domainName()))
                             + "," + quote(table.tableName())
                             + "," + (named?quoteNamed(memo):quote(memo))
-                            + ",'2','1','3','1',1,'HASH'," + table.sampleLimit()
+                            + ",'2','1','3','1'," + effectivePartitionNum(table.partitionNum(), table.bdTssOverrides()) + ",'HASH'," + table.sampleLimit()
                             + (newTarget ? "," + quoteNullable(table.reviserName(),named) + "," + quoteNullable(table.reviserUsername(),named) : "")
                             + (maxPartitionNums != null ? "," + maxPartitionNums.get(table.tableName()) : "")
                             + (configurationMetadata ? "," + quoteNamed(table.sourceTableName())
@@ -338,30 +343,26 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
 
     private void writeFieldRows(
             ScriptOutput output,
-            List<ReplayDbCompareVersionTableItem> tables, boolean newTarget, boolean named) throws IOException {
+            List<BdTssProjection> tables, boolean newTarget, boolean named) throws IOException {
         String header = "INSERT INTO tss_bcomp_field" + (newTarget ? "_new" : "") + "\n"
                 + "  (bcomp_index,field_name,field_type,field_memo,field_old_index,"
                 + "field_new_index,field_index_flag,field_enum_flag)\nVALUES\n";
         int batchPosition = 0;
         for (int tableIndex = 0; tableIndex < tables.size(); tableIndex++) {
-            List<ReplayDbCompareVersionField> fields = orderedFields(tables.get(tableIndex));
+            List<BdTssProjection.Field> fields = tables.get(tableIndex).fields();
             for (int fieldIndex = 0; fieldIndex < fields.size(); fieldIndex++) {
                 if (batchPosition == 0) {
                     output.write(header);
                 } else {
                     output.write(",\n");
                 }
-                ReplayDbCompareVersionField field = fields.get(fieldIndex);
-                String memo = hasText(field.columnComment())
-                        ? field.columnComment().trim() : field.columnName();
-                int order = fieldIndex + 1;
+                BdTssProjection.Field field = fields.get(fieldIndex);
+                String memo = field.memo() == null ? "NULL" : quoteTssText(field.memo(), named);
                 output.write("(" + (tableIndex + 1)
-                        + "," + quote(field.columnName())
-                        + ",'1'," + (named?quoteNamed(memo):quote(memo))
-                        + "," + quote(String.valueOf(order))
-                        + "," + quote(String.valueOf(order))
-                        + "," + quote(isComparisonKey(tables.get(tableIndex), field) ? "1" : "0")
-                        + ",'0')");
+                        + "," + quote(field.name()) + "," + quoteTssText(field.type(), named) + "," + memo
+                        + "," + quotePosition(field.oldIndex())
+                        + "," + quotePosition(field.newIndex())
+                        + "," + quote(field.key() ? "1" : "0") + ",'0')");
                 batchPosition++;
                 if (batchPosition == INSERT_BATCH_SIZE) {
                     output.write(";\n\n");
@@ -376,23 +377,84 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
 
     private void writeTableSqlRows(
             ScriptOutput output,
-            List<ReplayDbCompareVersionTableItem> tables, boolean newTarget, boolean named) throws IOException {
+            List<BdTssProjection> tables, boolean newTarget, boolean named) throws IOException {
         writeBatches(output, tables.size(),
                 "INSERT INTO tss_bcomp_table_sql" + (newTarget ? "_new" : "") + "\n"
                         + "  (bcomp_index,orig_sql,orig_database_id,dest_sql,dest_database_id)\nVALUES\n",
                 index -> {
-                    ReplayDbCompareVersionTableItem table = tables.get(index);
-                    var definition = table.customSql();
-                    String source = definition == null ? tableSelect(table)
-                            : customSelect(table, definition.sql(), definition.resultColumns());
-                    String target = definition != null && definition.targetSql() != null
-                            ? customSelect(table, definition.targetSql(), definition.targetResultColumns()) : source;
-                    return "(" + (index + 1) + "," + quoteQuery(table, source + "orig",named) + ",1,"
-                            + quoteQuery(table, target + "dest",named) + ",2)";
+                    BdTssProjection table = tables.get(index);
+                    return "(" + (index + 1) + "," + quoteTssText(table.origSql(), named) + ",1,"
+                            + quoteTssText(table.destSql(), named) + ",2)";
                 });
     }
 
-    private String tableSelect(ReplayDbCompareVersionTableItem table) {
+    public static int effectiveTssPartitionNum(ReplayDbCompareRegistration registration) {
+        return effectivePartitionNum(registration.partitionNum(), registration.bdTssOverrides());
+    }
+
+    private static int effectivePartitionNum(int nativePartition, BdTssOverrides overrides) {
+        // Untouched registrations historically emit one. After a BD override, follow the current Axon setting.
+        return overrides != null && overrides.partitionNum() != null ? nativePartition : 1;
+    }
+
+    public static BdTssProjection tssProjection(ReplayDbCompareRegistration registration) {
+        return tssProjection(registration, registration.compiledWhereSql());
+    }
+
+    public static BdTssProjection tssProjection(ReplayDbCompareRegistration registration, String compiledWhereSql) {
+        var nativeProjection = nativeTssProjection(registration, compiledWhereSql);
+        return registration.bdTssOverrides() == null ? nativeProjection : registration.bdTssOverrides().apply(nativeProjection);
+    }
+
+    public static BdTssProjection nativeTssProjection(ReplayDbCompareRegistration registration) {
+        return nativeTssProjection(registration, registration.compiledWhereSql());
+    }
+
+    public static BdTssProjection nativeTssProjection(ReplayDbCompareRegistration registration, String compiledWhereSql) {
+        if (registration.whereCondition() != null && !registration.whereCondition().groups().isEmpty()
+                && !hasText(compiledWhereSql)) {
+            throw new IllegalArgumentException("请先编译登记的查询条件");
+        }
+        List<ReplayDbCompareVersionField> fields = registration.fields().stream().map(field -> {
+            Integer primaryKeyOrder = field.primaryKeyOrder();
+            if (primaryKeyOrder == null && field.primaryKey()) {
+                int index = registration.orderingPrimaryKeyNames().indexOf(field.columnName());
+                if (index >= 0) primaryKeyOrder = index + 1;
+            }
+            return new ReplayDbCompareVersionField(field.columnName(), field.columnComment(), field.ordinalPosition(),
+                    field.primaryKey(), primaryKeyOrder, field.comparisonOrder());
+        }).toList();
+        var table = new ReplayDbCompareVersionTableItem(registration.id(), registration.version(),
+                registration.schemaName(), registration.tableName(), registration.tableComment(), registration.domainName(),
+                registration.reviserEmpNo(), registration.reviserUsername(), registration.reviserName(),
+                registration.groupOwnerEmpNo(), null, registration.groupOwnerName(), registration.whereCondition(),
+                compiledWhereSql, registration.compareLimit(), registration.registeredDate(), fields.size(), fields,
+                registration.partitionNum(), registration.sampleLimit(), registration.comparisonKey(),
+                registration.customSql(), registration.maxPartitionNum()).withConfigurationIdentity(registration.configurationIdentity());
+        return nativeProjection(table);
+    }
+
+    private static BdTssProjection effectiveProjection(ReplayDbCompareVersionTableItem table) {
+        var projection = nativeProjection(table);
+        return table.bdTssOverrides() == null ? projection : table.bdTssOverrides().apply(projection);
+    }
+
+    private static BdTssProjection nativeProjection(ReplayDbCompareVersionTableItem table) {
+        var definition = table.customSql();
+        String source = definition == null ? tableSelect(table)
+                : customSelect(table, definition.sql(), definition.resultColumns());
+        String target = definition != null && definition.targetSql() != null
+                ? customSelect(table, definition.targetSql(), definition.targetResultColumns()) : source;
+        List<BdTssProjection.Field> fields = new ArrayList<>();
+        for (var field : orderedFields(table)) {
+            long order = fields.size() + 1L;
+            String memo = hasText(field.columnComment()) ? field.columnComment().trim() : field.columnName();
+            fields.add(new BdTssProjection.Field(field.columnName(), "1", memo, order, order, isComparisonKey(table, field)));
+        }
+        return new BdTssProjection(source + "orig", target + "dest", fields);
+    }
+
+    private static String tableSelect(ReplayDbCompareVersionTableItem table) {
         String fields = String.join(",", orderedFields(table).stream()
                 .map(ReplayDbCompareVersionField::columnName).toList());
         StringBuilder select = new StringBuilder("(select ")
@@ -409,7 +471,7 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
         return select.append(") ").toString();
     }
 
-    private String customSelect(ReplayDbCompareVersionTableItem table, String query,
+    private static String customSelect(ReplayDbCompareVersionTableItem table, String query,
                                 List<ReplayDbCompareSqlColumn> resultColumns) {
         Map<String, ReplayDbCompareSqlColumn> columns = new HashMap<>();
         resultColumns.forEach(column -> columns.put(column.columnName(), column));
@@ -422,22 +484,19 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
         if (table.compareLimit() != null) {
             select.append(" order by ")
                     .append(String.join(",", table.comparisonKey().columnNames().stream()
-                            .map(this::quoteIdentifier).toList()))
+                            .map(ReplayDatabaseComparisonConfigScriptGenerator::quoteIdentifier).toList()))
                     .append(" limit ").append(table.compareLimit());
         }
         return select.append(") ").toString();
     }
 
-    private String quoteIdentifier(String name) {
+    private static String quoteIdentifier(String name) {
         return "\"" + name.replace("\"", "\"\"") + "\"";
     }
 
-    private String quoteQuery(ReplayDbCompareVersionTableItem table, String query,boolean named) {
-        if (named) return quoteNamed(query);
-        if (table.customSql() != null && query.indexOf('\\') >= 0) {
-            return "CONVERT(0x" + HexFormat.of().formatHex(query.getBytes(StandardCharsets.UTF_8)) + " USING utf8mb4)";
-        }
-        return quote(query);
+    private String quoteTssText(String value, boolean named) {
+        if (named || value.indexOf('\\') >= 0) return quoteNamed(value);
+        return quote(value);
     }
 
     private void writeBatches(
@@ -455,13 +514,13 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
         }
     }
 
-    private List<ReplayDbCompareVersionField> orderedFields(ReplayDbCompareVersionTableItem table) {
+    private static List<ReplayDbCompareVersionField> orderedFields(ReplayDbCompareVersionTableItem table) {
         return table.fields().stream()
                 .sorted(Comparator.comparingInt(ReplayDbCompareVersionField::comparisonOrder))
                 .toList();
     }
 
-    private List<ReplayDbCompareVersionField> orderedPrimaryKeyFields(
+    private static List<ReplayDbCompareVersionField> orderedPrimaryKeyFields(
             ReplayDbCompareVersionTableItem table) {
         if (table.comparisonKey() != null) {
             return table.comparisonKey().columnNames().stream().map(name -> table.fields().stream()
@@ -473,12 +532,16 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                 .toList();
     }
 
-    private boolean isComparisonKey(ReplayDbCompareVersionTableItem table, ReplayDbCompareVersionField field) {
+    private static boolean isComparisonKey(ReplayDbCompareVersionTableItem table, ReplayDbCompareVersionField field) {
         return table.comparisonKey() == null ? field.primaryKey() : table.comparisonKey().columnNames().contains(field.columnName());
     }
 
     private String quote(String value) {
         return "'" + value.replace("'", "''") + "'";
+    }
+
+    private String quotePosition(Long position) {
+        return position == null ? "NULL" : quote(position.toString());
     }
 
     private String quoteNullable(String value,boolean named) {
@@ -492,7 +555,7 @@ public class ReplayDatabaseComparisonConfigScriptGenerator {
                 : quote(value);
     }
 
-    private boolean hasText(String value) {
+    private static boolean hasText(String value) {
         return value != null && !value.isBlank();
     }
 

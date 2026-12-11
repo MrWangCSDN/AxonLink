@@ -12,6 +12,9 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareAuditPage;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareAuditQuery;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareChangeType;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssOverrides;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssProjection;
+import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonVersionConflictException;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareGlobalCounts;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterRequest;
@@ -194,6 +197,27 @@ public class ReplayDatabaseComparisonDao {
                 "SELECT * FROM dii_replay_db_compare_registration "
                         + "WHERE deleted=0 ORDER BY schema_name,table_name,id",
                 (row, rowNumber) -> mapRegistration(row, List.of()));
+        return withRegistrationFields(registrations);
+    }
+
+    public List<ReplayDbCompareRegistration> findActiveForBackfill(String schemaName, List<String> comparisonCodes) {
+        var rows = new LinkedHashMap<Long, ReplayDbCompareRegistration>();
+        for (int offset = 0; offset < comparisonCodes.size(); offset += 200) {
+            var codes = comparisonCodes.subList(offset, Math.min(offset + 200, comparisonCodes.size()));
+            var placeholders = String.join(",", Collections.nCopies(codes.size(), "?"));
+            var parameters = new ArrayList<String>();
+            parameters.add(schemaName);
+            parameters.addAll(codes);
+            var matches = jdbc.query("SELECT * FROM dii_replay_db_compare_registration "
+                            + "WHERE deleted=0 AND schema_name=? AND table_name IN (" + placeholders + ")",
+                    (row, number) -> mapRegistration(row, List.of()), parameters.toArray()).stream()
+                    .filter(registration -> schemaName.equals(registration.schemaName())).toList();
+            for (var row : withRegistrationFields(matches)) rows.put(row.id(), row);
+        }
+        return List.copyOf(rows.values());
+    }
+
+    private List<ReplayDbCompareRegistration> withRegistrationFields(List<ReplayDbCompareRegistration> registrations) {
         Map<Long, List<ReplayDbCompareField>> fields = findFieldsByRegistrationIds(
                 registrations.stream().map(ReplayDbCompareRegistration::id).toList());
         return registrations.stream()
@@ -395,6 +419,30 @@ public class ReplayDatabaseComparisonDao {
                 updatedBy, updatedName, Timestamp.valueOf(updatedAt),
                 conditionCodec.encode(whereCondition), compareLimit,
                 encodeOrderingPrimaryKeys(orderingPrimaryKeyNames), partitionNum, sampleLimit, maxPartitionNum, ReplayDatabaseComparisonKeys.encode(comparisonKey), id, expectedVersion) == 1;
+    }
+
+    public boolean updateBdBackfill(long id, long expectedVersion, String name, int partition, int sample,
+                                    int maximum, ReplayDbCompareKeySelection key, ReplayDbCompareCustomSql changedSql,
+                                    Long compareLimit, List<String> orderingKeys, String actor, String actorName,
+                                    LocalDateTime now) {
+        String sql = """
+                UPDATE dii_replay_db_compare_registration
+                   SET configuration_name=?, partition_num=?, sample_limit=?, max_partition_num=?,
+                       comparison_key_json=?, compare_limit=?, order_by_primary_keys_json=?,
+                       updated_by=?, updated_name=?, updated_at=?, version=version+1
+                """;
+        var values = new ArrayList<Object>(java.util.Arrays.asList(name, partition, sample, maximum,
+                ReplayDatabaseComparisonKeys.encode(key), compareLimit, encodeOrderingPrimaryKeys(orderingKeys),
+                actor, actorName, Timestamp.valueOf(now)));
+        if (changedSql != null) {
+            sql += ", registration_type='CUSTOM_SQL', source_table_name=?, custom_sql=?, result_columns_json=?, where_condition_json=NULL";
+            values.add(changedSql.sourceTableName());
+            values.add(changedSql.sql());
+            values.add(ReplayDatabaseComparisonCustomSqlCodec.encodeColumns(changedSql));
+        }
+        values.add(id);
+        values.add(expectedVersion);
+        return jdbc.update(sql + " WHERE id=? AND version=? AND deleted=0", values.toArray()) == 1;
     }
 
     public boolean touchSystemUpdate(long id, long expectedVersion, LocalDateTime updatedAt) {
@@ -1058,7 +1106,8 @@ public class ReplayDatabaseComparisonDao {
                 nullableLong(row, "compare_limit"),
                 decodeOrderingPrimaryKeys(row.getString("order_by_primary_keys_json")), null)
                 .withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
-                                .withCustomSql(readCustomSql(row)).withConfigurationIdentity(readConfigurationIdentity(row));
+                                .withCustomSql(readCustomSql(row)).withConfigurationIdentity(readConfigurationIdentity(row))
+                .withBdTssOverrides(BdTssOverrides.decode(row.getString("bd_tss_overrides")));
     }
 
     private ReplayDbCompareRegistration withFields(ReplayDbCompareRegistration row,
@@ -1070,7 +1119,7 @@ public class ReplayDatabaseComparisonDao {
                 row.registeredDate(), row.deleted(), row.deletedReason(), row.deletedBy(), row.deletedAt(),
                 row.version(), row.createdBy(), row.createdName(), row.createdAt(), row.updatedBy(),
                 row.updatedName(), row.updatedAt(), fields, row.whereCondition(), row.compareLimit(),
-                row.orderingPrimaryKeyNames(), row.metadataValidation()).withPartitionNum(row.partitionNum()).withSampleLimit(row.sampleLimit()).withMaxPartitionNum(row.maxPartitionNum()).withComparisonKey(row.comparisonKey()).withCustomSql(row.customSql()).withConfigurationIdentity(row.configurationIdentity());
+                row.orderingPrimaryKeyNames(), row.metadataValidation()).withPartitionNum(row.partitionNum()).withSampleLimit(row.sampleLimit()).withMaxPartitionNum(row.maxPartitionNum()).withComparisonKey(row.comparisonKey()).withCustomSql(row.customSql()).withConfigurationIdentity(row.configurationIdentity()).withBdTssOverrides(row.bdTssOverrides());
     }
 
     public boolean updateCustomSqlRegistration(
@@ -1267,6 +1316,16 @@ public class ReplayDatabaseComparisonDao {
         String source = row.getString("source_table_name");
         if (source == null || source.isBlank()) source = row.getString("table_name");
         return new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConfigurationIdentity(source, row.getString("configuration_name"));
+    }
+
+    /** Called inside the receiver transaction after its compare-and-set registration update. */
+    public void saveBdTssProjection(long id, long version, BdTssProjection nativeProjection,
+                                    BdTssProjection requested, Integer partitions) {
+        BdTssOverrides overrides = BdTssOverrides.between(nativeProjection, requested, partitions);
+        if (jdbc.update("UPDATE dii_replay_db_compare_registration SET bd_tss_overrides=? WHERE id=? AND version=? AND deleted=0",
+                BdTssOverrides.encode(overrides), id, version) != 1) {
+            throw new ReplayDatabaseComparisonVersionConflictException();
+        }
     }
 
     public void updateConfigurationIdentity(long id, com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareConfigurationIdentity identity) {

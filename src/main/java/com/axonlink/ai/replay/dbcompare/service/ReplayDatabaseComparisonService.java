@@ -1,5 +1,6 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareChangeType;
@@ -64,6 +65,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 @Service
@@ -145,6 +147,78 @@ public class ReplayDatabaseComparisonService {
                             String.valueOf(partitionNum))));
             return dao.findByIdIncludingDeleted(id);
         }));
+    }
+
+    public BdTssBackfillResult backfillBd(List<BdTssBackfillScript.Entry> entries, ReplayIssueOperator operator) {
+        Actor actor = requireActor(operator);
+        if (entries.isEmpty()) return BdTssBackfillResult.from(List.of());
+        return transactionTemplate.execute(status -> {
+            var codes = entries.stream().map(BdTssBackfillScript.Entry::comparisonCode).distinct().toList();
+            var registrations = dao.findActiveForBackfill(metadataService.schemaName(), codes).stream().collect(java.util.stream.Collectors.groupingBy(
+                    row -> new BdTssBackfillPlan.Identity(row.sourceTableName(), row.comparisonCode())));
+            var planner = new BdTssBackfillPlan(metadataService, scopeCompiler, customSqlAnalyzer);
+            var results = new ArrayList<BdTssBackfillResult.Item>();
+            var updates = new ArrayList<BdTssBackfillPlan.Update>();
+            for (var entry : entries) {
+                var identity = new BdTssBackfillPlan.Identity(entry.sourceTableName(), entry.comparisonCode());
+                var matches = registrations.getOrDefault(identity, List.of());
+                if (!identity.hasTableSubscript() || matches.size() != 1) {
+                    String message = matches.size() > 1 ? "多个有效登记使用同一来源表及配置编号" : "未匹配该表及下标的有效登记";
+                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
+                            BdTssBackfillResult.Status.SKIPPED, message));
+                    continue;
+                }
+                var current = matches.get(0);
+                BdTssBackfillPlan.Update plan;
+                try {
+                    partitionForSave(entry.partitionNum(), ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(current), operator);
+                    sampleForSave(entry.sampleLimit(), current.sampleLimit(), operator);
+                    maximumForSave(entry.maxPartitionNum(), current.maxPartitionNum());
+                    plan = planner.prepare(current, entry);
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException("配置 " + entry.comparisonCode() + "：" + e.getMessage(), e);
+                }
+                if (plan.details().isEmpty()) {
+                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
+                            BdTssBackfillResult.Status.UNCHANGED, "配置相同"));
+                } else {
+                    updates.add(plan);
+                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
+                            BdTssBackfillResult.Status.UPDATED, "已回补"));
+                }
+            }
+            updates.sort(Comparator.comparingLong(plan -> plan.current().id()));
+            LocalDateTime now = LocalDateTime.now(clock);
+            for (var plan : updates) applyBdBackfill(plan, planner, actor, now);
+            return BdTssBackfillResult.from(results);
+        });
+    }
+
+    private void applyBdBackfill(BdTssBackfillPlan.Update plan, BdTssBackfillPlan planner, Actor actor, LocalDateTime now) {
+        var current = plan.current();
+        var entry = plan.entry();
+        var selection = plan.selection();
+        var orderingKeys = current.orderingPrimaryKeyNames();
+        if (!Objects.equals(selection.compareLimit(), current.compareLimit())
+                || !Objects.equals(selection.key(), current.comparisonKey())) {
+            orderingKeys = selection.compareLimit() == null ? List.of() : selection.key().columnNames();
+        }
+        String name = current.configurationName().equals(plan.configurationName()) && current.configurationIdentity() != null
+                ? current.configurationIdentity().configurationName() : plan.configurationName();
+        if (!dao.updateBdBackfill(current.id(), current.version(), name, plan.partition(), entry.sampleLimit(),
+                entry.maxPartitionNum(), selection.key(), selection.customSql(), selection.compareLimit(),
+                orderingKeys, actor.empNo(), actor.name(), now)) {
+            throw new ReplayDatabaseComparisonVersionConflictException();
+        }
+        if (!selection.fields().equals(current.fields())) {
+            dao.replaceFields(current.id(), selection.fields(), now);
+        }
+        var updated = dao.findByIdIncludingDeleted(current.id());
+        var nativeProjection = ReplayDatabaseComparisonConfigScriptGenerator.nativeTssProjection(
+                planner.withLegacyKeyOrder(updated), selection.customSql() == null ? plan.whereSql() : null);
+        dao.saveBdTssProjection(current.id(), current.version() + 1, nativeProjection, plan.desired(), entry.partitionNum());
+        writeAudit(current.id(), current.schemaName(), current.tableName(), ReplayDbCompareAuditOperation.UPDATE,
+                current.version() + 1, "bd回补", actor, now, plan.details());
     }
 
     private int partitionForSave(Integer requested, int current, ReplayIssueOperator operator) {
@@ -1451,7 +1525,7 @@ public class ReplayDatabaseComparisonService {
                 registration.createdBy(), registration.createdName(), registration.createdAt(),
                 registration.updatedBy(), registration.updatedName(), registration.updatedAt(), fields,
                 registration.whereCondition(), registration.compareLimit(),
-                registration.orderingPrimaryKeyNames(), validation).withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum()).withComparisonKey(registration.comparisonKey()).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity());
+                registration.orderingPrimaryKeyNames(), validation).withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum()).withComparisonKey(registration.comparisonKey()).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity()).withBdTssOverrides(registration.bdTssOverrides());
     }
 
     private ReplayDbCompareRegistration mappedPerson(ReplayDbCompareRegistration registration) {
@@ -1472,7 +1546,7 @@ public class ReplayDatabaseComparisonService {
                 registration.updatedBy(), registration.updatedName(), registration.updatedAt(), registration.fields(),
                 registration.whereCondition(), registration.compareLimit(), registration.orderingPrimaryKeyNames(),
                 registration.metadataValidation()).withPartitionNum(registration.partitionNum())
-                .withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum()).withComparisonKey(registration.comparisonKey()).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity());
+                .withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum()).withComparisonKey(registration.comparisonKey()).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity()).withBdTssOverrides(registration.bdTssOverrides());
     }
 
     private ReplayDbCompareField withExistsInBase(ReplayDbCompareField field, Boolean existsInBase) {

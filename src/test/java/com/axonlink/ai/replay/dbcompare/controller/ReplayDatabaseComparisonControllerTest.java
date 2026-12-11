@@ -126,6 +126,18 @@ class ReplayDatabaseComparisonControllerTest {
     }
 
     @Test
+    void bdBackfillRequiresHumanLoginAndOnlyAcceptsTheBdScriptFormat() throws Exception {
+        String url = "/api/ai/parallel-replay/database-comparison-fields/bd-backfill";
+        var upload = new MockMultipartFile("file", "bad.sql", "text/plain", "invalid".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        mvc.perform(multipart(url).file(upload)).andExpect(status().isUnauthorized());
+        when(resolver.resolve(any())).thenReturn(new UserPrincipalResolver.Resolved("TOKEN", com.axonlink.security.DiiTokenBypassFilter.DII_PRINCIPAL, null));
+        mvc.perform(multipart(url).file(upload)).andExpect(status().isForbidden());
+        when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
+        mvc.perform(multipart(url).file(upload)).andExpect(status().isBadRequest());
+        verifyNoInteractions(service);
+    }
+
+    @Test
     void customSqlConfigurationsRequireHumanLogin() throws Exception {
         mvc.perform(post("/api/ai/parallel-replay/database-comparison-fields/custom-sql/configurations")
                         .contentType(MediaType.APPLICATION_JSON)

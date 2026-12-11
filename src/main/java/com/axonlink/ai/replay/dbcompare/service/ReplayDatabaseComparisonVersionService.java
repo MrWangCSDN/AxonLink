@@ -135,7 +135,7 @@ public class ReplayDatabaseComparisonVersionService {
                     registration.orderingPrimaryKeyNames(), registration.metadataValidation())
                     .withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum())
                     .withComparisonKey(registration.comparisonKey())
-                    .withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity());
+                    .withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity()).withBdTssOverrides(registration.bdTssOverrides());
         }).toList();
     }
 
@@ -335,7 +335,7 @@ public class ReplayDatabaseComparisonVersionService {
                     .withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum())
                     .withComparisonKey(prepared.comparisonKey())
                     .withCustomSql(prepared.definition())
-                    .withConfigurationIdentity(registration.configurationIdentity()));
+                    .withConfigurationIdentity(registration.configurationIdentity()).withBdTssOverrides(registration.bdTssOverrides()));
         } catch (ReplayBaseDatabaseUnavailableException exception) {
             errors.add(gateError(registration, ReplayDbCompareMetadataStatus.UNAVAILABLE,
                     List.of(), exception.getMessage()));
@@ -451,7 +451,7 @@ public class ReplayDatabaseComparisonVersionService {
                 snapshotFields, compiledScope.conditionTree(), compiledScope.compareLimit(),
                 registration.orderingPrimaryKeyNames(), compiledScope.whereSql(), null)
                 .withPartitionNum(registration.partitionNum()).withSampleLimit(registration.sampleLimit()).withMaxPartitionNum(registration.maxPartitionNum())
-                .withComparisonKey(snapshotKey).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity()));
+                .withComparisonKey(snapshotKey).withCustomSql(registration.customSql()).withConfigurationIdentity(registration.configurationIdentity()).withBdTssOverrides(registration.bdTssOverrides()));
     }
 
     private boolean hasCompletePrimaryKeyOrder(List<ReplayBaseColumnOption> columns) {

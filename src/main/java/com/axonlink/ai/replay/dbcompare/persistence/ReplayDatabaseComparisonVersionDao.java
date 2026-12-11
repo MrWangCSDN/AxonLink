@@ -8,6 +8,7 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterRequest;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareHeaderFilterResult;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssOverrides;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSampleLimit;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionPage;
@@ -116,8 +117,8 @@ public class ReplayDatabaseComparisonVersionDao {
                             + "schema_name,table_name,table_comment,domain_name,reviser_emp_no,"
                             + "reviser_username,reviser_name,group_owner_emp_no,group_owner_username,"
                             + "group_owner_name,where_condition_json,where_sql,compare_limit,registered_date,partition_num,sample_limit,comparison_key_json,"
-                            + "registration_type,source_table_name,custom_sql,result_columns_json,max_partition_num,configuration_name) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            + "registration_type,source_table_name,custom_sql,result_columns_json,max_partition_num,configuration_name,bd_tss_overrides) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setLong(1, versionId);
             statement.setLong(2, registration.id());
@@ -146,6 +147,7 @@ public class ReplayDatabaseComparisonVersionDao {
             statement.setInt(25, registration.maxPartitionNum());
             statement.setString(26, registration.configurationIdentity() == null ? ""
                     : registration.configurationIdentity().configurationName());
+            statement.setString(27, BdTssOverrides.encode(registration.bdTssOverrides()));
             return statement;
         }, keys);
         Number key = keys.getKey();
@@ -230,7 +232,8 @@ public class ReplayDatabaseComparisonVersionDao {
                                 row.getInt("field_count"), List.of()).withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
                                 .withCustomSql(ReplayDatabaseComparisonCustomSqlCodec.decode(row.getString("registration_type"),
                                         row.getString("source_table_name"), row.getString("custom_sql"), row.getString("result_columns_json")))
-                                .withConfigurationIdentity(configurationIdentity(row))),
+                                .withConfigurationIdentity(configurationIdentity(row))
+                                .withBdTssOverrides(BdTssOverrides.decode(row.getString("bd_tss_overrides")))),
                 versionId);
         Map<Long, List<ReplayDbCompareVersionField>> fields = findVersionFields(
                 rows.stream().map(SnapshotRow::id).toList());
@@ -297,7 +300,8 @@ public class ReplayDatabaseComparisonVersionDao {
                                 row.getInt("field_count"), List.of()).withPartitionNum(row.getInt("partition_num")).withSampleLimit(java.util.Objects.requireNonNullElse(row.getObject("sample_limit", Integer.class), 100)).withMaxPartitionNum(row.getInt("max_partition_num")).withComparisonKey(ReplayDatabaseComparisonKeys.decode(row.getString("comparison_key_json")))
                                 .withCustomSql(ReplayDatabaseComparisonCustomSqlCodec.decode(row.getString("registration_type"),
                                         row.getString("source_table_name"), row.getString("custom_sql"), row.getString("result_columns_json")))
-                                .withConfigurationIdentity(configurationIdentity(row))),
+                                .withConfigurationIdentity(configurationIdentity(row))
+                                .withBdTssOverrides(BdTssOverrides.decode(row.getString("bd_tss_overrides")))),
                 arguments.toArray());
         Map<Long, List<ReplayDbCompareVersionField>> fields = findVersionFields(
                 rows.stream().map(SnapshotRow::id).toList());
@@ -524,7 +528,7 @@ public class ReplayDatabaseComparisonVersionDao {
                 item.groupOwnerEmpNo(), item.groupOwnerUsername(), item.groupOwnerName(),
                 item.whereCondition(), item.whereSql(), item.compareLimit(), item.registeredDate(),
                 item.fieldCount(), fields).withPartitionNum(item.partitionNum()).withSampleLimit(item.sampleLimit()).withMaxPartitionNum(item.maxPartitionNum()).withComparisonKey(item.comparisonKey()).withCustomSql(item.customSql())
-                .withConfigurationIdentity(item.configurationIdentity());
+                .withConfigurationIdentity(item.configurationIdentity()).withBdTssOverrides(item.bdTssOverrides());
     }
 
     private ReplayDbCompareConfigurationIdentity configurationIdentity(java.sql.ResultSet row) throws SQLException {
