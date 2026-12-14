@@ -42,14 +42,15 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
                 request("两侧查询", SQL, null, "source_table", 1));
         assertFalse(payload.has("targetSql"));
         var source = analysis(SQL);
-        String targetSql = "select old_id as id, amount as total_amt from legacy_table";
-        var target = new ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "legacy_table", null,
+        String targetSql = "select id, amount as total_amt from source_table";
+        var target = new ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "source_table", null,
                 source.resultColumns(), List.of("id"));
         var fields = List.of(new ReplayDbCompareField("id", "id", 1, false, 1),
                 new ReplayDbCompareField("total_amt", "total_amt", 2, false, 2));
         var key = new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id"));
         var prepared = new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(source, target, fields, key);
         doReturn(prepared).when(analyzer).prepare(eq(SQL), eq(targetSql), any(), any(), any());
+        doReturn(prepared).when(analyzer).prepareStored(eq(prepared.definition()), any(), any(), any());
         payload.put("targetSql", targetSql);
         var saved = service.createCustomSql(json.treeToValue(payload, ReplayDbCompareCustomSqlSaveRequest.class), operator());
         assertEquals(prepared.definition(), saved.customSql());
@@ -205,10 +206,9 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
         metadata = mock(ReplayBaseMetadataService.class);
         analyzer = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         when(analyzer.analyze(any())).thenAnswer(call -> analysis(call.getArgument(0)));
-        when(analyzer.prepare(any(), any(), any(), any())).thenAnswer(call -> new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(
-                analysis(call.getArgument(0)), List.of(new ReplayDbCompareField("id", "标识", 1, true, 1),
-                new ReplayDbCompareField("total_amt", "总金额", 2, false, 2)),
-                new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id"))));
+        when(analyzer.prepareStored(any(), any(), any(), any())).thenAnswer(call ->
+                prepared(call.<ReplayDbCompareCustomSql>getArgument(0).sql()));
+        when(analyzer.prepare(any(), any(), any(), any())).thenAnswer(call -> prepared(call.getArgument(0)));
         var base = new ReplayBaseMetadataSnapshot(true, "source_table", "来源表", List.of(
                 new ReplayBaseColumnOption("id", "标识", 1, true, 1),
                 new ReplayBaseColumnOption("amount", "金额", 2, false, null)));
@@ -223,6 +223,47 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
                 new ReplayDatabaseComparisonConfigurationHasher(), users, jdbc, CLOCK);
         versionService.setTablePersonDao(new ReplayDatabaseTablePersonDao(jdbc));
         versionService.setCustomSqlAnalyzer(analyzer);
+    }
+
+    @Test
+    void changingOnlyTheReadPartitionsChecksCustomSqlButANoopAndViewingTheRecordStayCompatible() {
+        var properties = new com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties();
+        properties.setPartitionAdminEmpNos(List.of("100"));
+        service.setPartitionProperties(properties);
+        var row = service.createCustomSql(request("历史登记", SQL, null, "source_table", 1), operator());
+        var valid = service.updatePartitioning(row.id(), row.version(), 2, operator());
+        assertEquals(2, valid.partitionNum());
+        doThrow(new IllegalArgumentException("业务键必须保留原名")).when(analyzer).prepare(
+                eq(SQL), eq(List.of("id", "total_amt")), eq(List.of("id")), isNull());
+
+        assertEquals(ReplayDbCompareMetadataStatus.VALID, service.detail(row.id()).metadataValidation().status());
+        assertEquals(valid.version(), service.updatePartitioning(row.id(), valid.version(), 2, operator()).version());
+        var failure = assertThrows(ReplayDatabaseComparisonGenerationException.class,
+                () -> service.updatePartitioning(row.id(), valid.version(), 3, operator()));
+        assertEquals("CUSTOM_SQL_INVALID", failure.errorCode());
+        assertTrue(failure.getMessage().contains("保留原名"));
+        assertEquals(valid.version(), dao.findByIdIncludingDeleted(row.id()).version());
+        assertEquals(2, dao.searchAuditEvents(ReplayDbCompareAuditQuery.empty(0, 50)).total());
+    }
+
+    @Test
+    void unchangedLegacyBackfillSkipsWriteChecksButEvenANameChangeRevalidatesTheSavedSql() {
+        var saved = service.createCustomSql(request("既有配置", SQL, null, "source_table", 1), operator());
+        var result = saved.customSql().resultColumns();
+        var old = saved.withCustomSql(new ReplayDbCompareCustomSql(SQL, "source_table", result,
+                "select id, amount as total_amt from legacy_table", "legacy_table", result));
+        var projection = ReplayDatabaseComparisonConfigScriptGenerator.tssProjection(old);
+        var fields = projection.fields().stream().map(field -> new BdTssBackfillScript.Field(
+                field.name(), field.type(), field.memo(), field.oldIndex(), field.newIndex(), field.key())).toList();
+        var planner = new BdTssBackfillPlan(metadata, new ReplayDatabaseComparisonScopeCompiler(
+                new ReplayDatabaseComparisonConditionCodec()), new ReplayDatabaseComparisonCustomSqlAnalyzer(null, null, metadata));
+        var same = new BdTssBackfillScript.Entry("source_table", old.comparisonCode(), old.configurationName(),
+                1, old.sampleLimit(), old.maxPartitionNum(), projection.origSql(), projection.destSql(), fields);
+        assertTrue(planner.prepare(old, same).details().isEmpty());
+        var changed = new BdTssBackfillScript.Entry("source_table", old.comparisonCode(), "修改名称",
+                1, old.sampleLimit(), old.maxPartitionNum(), projection.origSql(), projection.destSql(), fields);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> planner.prepare(old, changed))
+                .getMessage().contains("主表不一致"));
     }
 
     @Test
@@ -526,6 +567,13 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
                 "source_table", first.customSql().resultColumns()));
         var hasher = new ReplayDatabaseComparisonConfigurationHasher();
         assertNotEquals(hasher.hash(List.of(first)), hasher.hash(List.of(changed)));
+    }
+
+    private ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql prepared(String sql) {
+        return new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(analysis(sql), List.of(
+                new ReplayDbCompareField("id", "标识", 1, true, 1),
+                new ReplayDbCompareField("total_amt", "总金额", 2, false, 2)),
+                new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id")));
     }
 
     private ReplayDbCompareSqlAnalysis analysis(String sql) {

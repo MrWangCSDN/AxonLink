@@ -564,20 +564,20 @@ class ReplayDatabaseComparisonServiceTest {
         var custom = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         service.setCustomSqlAnalyzer(custom);
         var source = "select acct_no from acct_master where acct_no > 0";
-        var target = "select acct_no from acct_base where acct_no > 5";
+        var target = "select acct_no from acct_master where acct_no > 5";
         var sourceSql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(source).sql();
         var targetSql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(target).sql();
         var columns = List.of(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn("acct_no", "acct_no", "int", 1));
         var key = List.of("acct_no");
         when(custom.prepare(sourceSql, targetSql, key, key, null)).thenReturn(new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(
                 new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(sourceSql, "base_schema", "acct_master", null, columns, key),
-                new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "acct_base", null, columns, key),
+                new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "acct_master", null, columns, key),
                 row.fields(), new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", key)));
         var changed = new BdTssBackfillScript.Entry(baseline.sourceTableName(), baseline.comparisonCode(), baseline.configurationName(),
                 1, 100, 64, "(" + source + ") orig", "(" + target + ") dest", baseline.fields());
         assertEquals(1, service.backfillBd(List.of(changed), creator).updated());
         var updated = dao.findByIdIncludingDeleted(row.id());
-        assertEquals("acct_base", updated.customSql().targetTableName());
+        assertEquals("acct_master", updated.customSql().targetTableName());
         assertEquals(sourceSql, updated.customSql().sql());
         assertEquals(targetSql, updated.customSql().targetSql());
         assertEquals(changed, bdEntry(updated, updated.configurationName()));

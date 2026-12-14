@@ -137,6 +137,14 @@ public class ReplayDatabaseComparisonService {
             if (current.partitionNum() == partitionNum) {
                 return current;
             }
+            if (current.customSql() != null) {
+                try {
+                    checkRegisteredSql(current.schemaName(), current.customSql(), current.fields(),
+                            current.comparisonKey(), current.compareLimit(), true);
+                } catch (IllegalArgumentException failure) {
+                    throw invalidCustomSql(failure.getMessage());
+                }
+            }
             if (!dao.updatePartitioning(id, version, partitionNum, actor.empNo(), actor.name(), now)) {
                 throw new ReplayDatabaseComparisonVersionConflictException();
             }
@@ -901,24 +909,31 @@ public class ReplayDatabaseComparisonService {
                 : validation.withOrderingPrimaryKeyDrift(savedOrderingPrimaryKeyNames, currentPrimaryKeys);
     }
 
+    private void checkRegisteredSql(String schema, ReplayDbCompareCustomSql definition,
+            List<ReplayDbCompareField> fields, ReplayDbCompareKeySelection key, Long limit, boolean forUpdate) {
+        if (key == null || !"RESULT_KEY".equals(key.indexType())) {
+            throw new IllegalArgumentException("结果比对键未配置");
+        }
+        var names = fields.stream().sorted(Comparator.comparingInt(ReplayDbCompareField::comparisonOrder))
+                .map(ReplayDbCompareField::columnName).toList();
+        var prepared = forUpdate
+                ? prepareCustomSql(definition.sql(), definition.targetSql(), names, key.columnNames(), limit)
+                : customSqlAnalyzer.prepareStored(definition, names, key.columnNames(), limit);
+        if (!identifier(schema).equals(identifier(prepared.analysis().schemaName()))
+                || !identifier(definition.sourceTableName()).equals(identifier(prepared.analysis().sourceTableName()))) {
+            throw new IllegalArgumentException("SQL 来源表与登记不一致");
+        }
+        if (definition.targetSql() != null && !identifier(definition.targetTableName())
+                .equals(identifier(prepared.targetAnalysis().sourceTableName()))) {
+            throw new IllegalArgumentException("目标库 SQL 关联表与登记不一致");
+        }
+    }
+
     private ReplayDbCompareMetadataValidation customSqlValidation(
             String schema, ReplayDbCompareCustomSql definition, List<ReplayDbCompareField> fields,
             ReplayDbCompareKeySelection key, Long limit) {
         try {
-            if (key == null || !"RESULT_KEY".equals(key.indexType())) {
-                throw new IllegalArgumentException("结果比对键未配置");
-            }
-            var prepared = prepareCustomSql(definition.sql(), definition.targetSql(), fields.stream()
-                    .sorted(Comparator.comparingInt(ReplayDbCompareField::comparisonOrder))
-                    .map(ReplayDbCompareField::columnName).toList(), key.columnNames(), limit);
-            if (!identifier(schema).equals(identifier(prepared.analysis().schemaName()))
-                    || !identifier(definition.sourceTableName()).equals(identifier(prepared.analysis().sourceTableName()))) {
-                throw new IllegalArgumentException("SQL 来源表与登记不一致");
-            }
-            if (definition.targetSql() != null && !identifier(definition.targetTableName())
-                    .equals(identifier(prepared.targetAnalysis().sourceTableName()))) {
-                throw new IllegalArgumentException("目标库 SQL 关联表与登记不一致");
-            }
+            checkRegisteredSql(schema, definition, fields, key, limit, false);
             return ReplayDbCompareMetadataValidation.valid();
         } catch (IllegalArgumentException exception) {
             return ReplayDbCompareMetadataValidation.of(ReplayDbCompareMetadataStatus.CUSTOM_SQL_INVALID,

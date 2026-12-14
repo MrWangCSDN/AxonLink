@@ -2,9 +2,12 @@ package com.axonlink.ai.replay.dbcompare.service;
 
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
+import com.alibaba.druid.sql.ast.expr.SQLMethodInvokeExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
+import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLTableSource;
+import com.alibaba.druid.sql.dialect.postgresql.visitor.PGASTVisitorAdapter;
 import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlAnalyzer.ParsedSql;
 import com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlAnalyzer.TableBinding;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseKeyOption;
@@ -44,7 +47,8 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
     }
 
     /** Maps result names onto the indexed columns of the first outer FROM occurrence. */
-    static Map<String, String> directColumns(ParsedSql parsed, Map<String, ReplayBaseMetadataSnapshot> metadata) {
+    static Map<String, String> directColumns(ParsedSql parsed, Map<String, ReplayBaseMetadataSnapshot> metadata,
+                                             boolean registration) {
         var query = parsed.query();
         var first = parsed.outerTables().get(0);
         String qualifier = first.qualifier();
@@ -56,6 +60,9 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         if (joined) {
             var output = joinOutput(query.getFrom(), parsed.outerTables().iterator(), first, metadata);
             visible.removeIf(name -> !output.get(name).fromFirst());
+        }
+        if (registration) {
+            validateProjection(parsed, first, firstColumns, visible, joined);
         }
         Map<String, String> projected = new LinkedHashMap<>();
         for (var item : query.getSelectList()) {
@@ -87,6 +94,58 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
             if (name != null) projected.put(name, physical);
         }
         return projected;
+    }
+
+    /**
+     * Inspect SELECT expressions only. JOIN, WHERE and EXISTS may still use the other tables.
+     * The SQL parser represents a qualified column as a property whose owner is itself an identifier.
+     */
+    private static void validateProjection(ParsedSql parsed, TableBinding first, Set<String> columns,
+                                           Set<String> visible, boolean joined) {
+        if (parsed.query().getFrom() instanceof SQLExprTableSource table
+                && table.getColumnsDirect() != null && !table.getColumnsDirect().isEmpty()) {
+            throw new IllegalArgumentException("请在 SELECT 中指定别名，不能在 FROM 中重命名首表字段");
+        }
+        var visitor = new PGASTVisitorAdapter() {
+            private void requireColumn(boolean valid, String name) {
+                if (!valid) throw new IllegalArgumentException("查询字段 " + name + " 不属于外层 FROM 首表 "
+                        + first.tableName() + " 或在表中不存在，请使用首表字段。关联表仅可用于筛选");
+            }
+
+            @Override public boolean visit(SQLIdentifierExpr column) {
+                // Druid models YEAR in EXTRACT(YEAR FROM value) as an identifier. Still visit value.
+                if (column.getParent() instanceof SQLMethodInvokeExpr call
+                        && "EXTRACT".equalsIgnoreCase(call.getMethodName()) && call.getFrom() != null
+                        && call.getArguments().size() == 1 && call.getArgument(0) == column) {
+                    return false;
+                }
+                requireColumn(visible.contains(sqlIdentifier(column.getName())), column.getName());
+                return false;
+            }
+
+            @Override public boolean visit(SQLPropertyExpr column) {
+                requireColumn(column.getOwner() instanceof SQLIdentifierExpr owner
+                        && first.qualifier().equals(sqlIdentifier(owner.getName()))
+                        && ("*".equals(column.getName()) || columns.contains(sqlIdentifier(column.getName()))),
+                        column.getName());
+                return false;
+            }
+
+            @Override public boolean visit(SQLAllColumnExpr star) {
+                // COUNT(*) has no owner and is not a projection of every joined column.
+                if (star.getOwner() != null) {
+                    requireColumn(star.getOwner() instanceof SQLIdentifierExpr owner
+                            && first.qualifier().equals(sqlIdentifier(owner.getName())), "*");
+                }
+                return false;
+            }
+        };
+        for (var item : parsed.query().getSelectList()) {
+            if (joined && item.getExpr() instanceof SQLAllColumnExpr star && star.getOwner() == null) {
+                throw new IllegalArgumentException("多表查询请使用外层 FROM 首表的别名.* 或逐列指定首表字段");
+            }
+            item.getExpr().accept(visitor);
+        }
     }
 
     private static void addStarColumns(Map<String, String> projected, Set<String> names) {
@@ -143,6 +202,33 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
             indexes = indexes.stream().filter(key -> !key.columnNames().isEmpty() &&
                     ("PRIMARY_KEY".equals(key.indexType()) || "UNIQUE_INDEX".equals(key.indexType())))
                     .sorted(Comparator.comparing(key -> !"PRIMARY_KEY".equals(key.indexType()))).toList();
+        }
+
+        /** A key column needs both its own output name and a direct reference to that physical column. */
+        List<ReplayBaseKeyOption> originalKeys(List<ReplayDbCompareSqlColumn> columns, String table) {
+            Set<String> labels = new HashSet<>();
+            columns.forEach(column -> labels.add(column.columnName()));
+            var seen = new HashSet<Set<String>>();
+            var options = new ArrayList<ReplayBaseKeyOption>();
+            var hints = new ArrayList<String>();
+            for (var index : indexes) {
+                List<String> group = canonicalGroup(index.columnNames());
+                if (group.isEmpty() || !seen.add(Set.copyOf(group))) continue;
+                var missing = index.columnNames().stream().filter(name ->
+                        !labels.contains(canonicalName(name)) || !name.equals(physicalByResult.get(canonicalName(name)))).toList();
+                if (missing.isEmpty()) {
+                    options.add(new ReplayBaseKeyOption(index.indexName(), index.indexType(), group));
+                } else if (hints.size() < 3) {
+                    String type = "PRIMARY_KEY".equals(index.indexType()) ? "主键" : "唯一索引 " + index.indexName() + " ";
+                    hints.add(type + "缺少 " + String.join("、", missing));
+                }
+            }
+            if (options.isEmpty()) {
+                String hint = hints.isEmpty() ? "" : "。" + String.join("，", hints);
+                throw new IllegalArgumentException("查询字段未覆盖完整主键或唯一索引，请直接查询外层 FROM 首表 "
+                        + table + " 的一组完整键列并保留原名" + hint);
+            }
+            return List.copyOf(options);
         }
 
         List<ReplayBaseKeyOption> availableKeys(List<ReplayDbCompareSqlColumn> columns, List<String> preferred) {

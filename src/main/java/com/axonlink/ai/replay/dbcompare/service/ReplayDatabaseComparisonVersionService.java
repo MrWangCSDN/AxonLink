@@ -309,10 +309,7 @@ public class ReplayDatabaseComparisonVersionService {
                     .sorted(Comparator.comparingInt(ReplayDbCompareField::comparisonOrder))
                     .map(ReplayDbCompareField::columnName).toList();
             var definition = registration.customSql();
-            var prepared = definition.targetSql() == null
-                    ? customSqlAnalyzer.prepare(definition.sql(), fields, savedKey.columnNames(), registration.compareLimit())
-                    : customSqlAnalyzer.prepare(definition.sql(), definition.targetSql(), fields,
-                            savedKey.columnNames(), registration.compareLimit());
+            var prepared = customSqlAnalyzer.prepareStored(definition, fields, savedKey.columnNames(), registration.compareLimit());
             var analysis = prepared.analysis();
             if (!normalize(registration.sourceTableName()).equals(normalize(analysis.sourceTableName()))) {
                 throw new IllegalArgumentException("关联基础表在创建后固定，请修正 SQL 来源表");

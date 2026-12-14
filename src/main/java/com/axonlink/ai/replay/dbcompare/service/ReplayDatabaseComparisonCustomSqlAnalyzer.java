@@ -63,6 +63,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 @Service
@@ -112,12 +113,13 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         this.metadataService = metadataService;
     }
 
+    private enum Validation { REGISTRATION, STORED }
+
     public ReplayDbCompareSqlAnalysis analyze(String sql) {
-        return inspect(sql, false, List.of()).analysis();
+        return inspect(parseSql(sql), Validation.REGISTRATION, false, List.of()).analysis();
     }
 
-    private Inspection inspect(String sql, boolean directProjectionKeys, List<String> preferredKeys) {
-        ParsedSql parsed = parseSql(sql);
+    private Inspection inspect(ParsedSql parsed, Validation validation, boolean paired, List<String> preferredKeys) {
         String schema = properties.getBaseSchema();
         if (schema == null || !SCHEMA.matcher(schema.trim()).matches()) {
             throw new ReplayBaseDatabaseUnavailableException("BASE 母库配置无效");
@@ -137,12 +139,21 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             if (source == null || !source.tableExists() || source.keyOptions().isEmpty()) {
                 throw new IllegalArgumentException("来源表缺少有效主键或唯一索引：" + parsed.sourceTableName());
             }
+            boolean registration = validation == Validation.REGISTRATION;
+            var projections = registration || paired || parsed.containsJoin()
+                    ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
+                            ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed, outerMetadata, registration),
+                            source.keyOptions()) : null;
+            if (registration) explain(connection, parsed.sql());
             List<ReplayDbCompareSqlColumn> columns = resultColumns(connection, parsed.sql());
-            var projections = directProjectionKeys || parsed.containsJoin() ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
-                    ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed, outerMetadata), source.keyOptions()) : null;
-            var availableKeys = projections == null
-                    ? ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions())
-                    : projections.availableKeys(columns, preferredKeys);
+            List<ReplayBaseKeyOption> availableKeys;
+            if (registration) {
+                availableKeys = projections.originalKeys(columns, source.tableName());
+            } else if (projections == null) {
+                availableKeys = ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions());
+            } else {
+                availableKeys = projections.availableKeys(columns, preferredKeys);
+            }
             if (availableKeys.isEmpty()) {
                 if (parsed.containsJoin()) {
                     throw new IllegalArgumentException("结果字段未直接包含外层 FROM 首表 " + source.tableName()
@@ -164,15 +175,38 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     public AnalyzedQueries analyzePair(String sql, String targetSql) {
-        return analyzePair(sql, targetSql, List.of());
+        return analyzePair(sql, targetSql, List.of(), Validation.REGISTRATION);
     }
 
-    private AnalyzedQueries analyzePair(String sql, String targetSql, List<String> preferredKeys) {
-        var sourceSide = analyzeSide(sql, "源库");
-        var targetSide = analyzeSide(targetSql, "目标库");
+    private AnalyzedQueries analyzePair(String sql, String targetSql, List<String> preferredKeys, Validation validation) {
+        var sourceQuery = forSide("源库", () -> parseSql(sql));
+        var targetQuery = forSide("目标库", () -> parseSql(targetSql));
+        if (validation == Validation.REGISTRATION && !sourceQuery.sourceTableName().equals(targetQuery.sourceTableName())) {
+            throw new IllegalArgumentException("源 SQL 和目标 SQL 主表不一致。源端主表 " + sourceQuery.sourceTableName()
+                    + "，目标端主表 " + targetQuery.sourceTableName() + "。请检查两侧外层 FROM 首表");
+        }
+        var sourceSide = forSide("源库", () -> inspect(sourceQuery, validation, true, List.of()));
+        var targetSide = forSide("目标库", () -> inspect(targetQuery, validation, true, List.of()));
         var source = sourceSide.analysis();
         var target = targetSide.analysis();
         var targetColumns = columnsByName(target);
+        if (validation == Validation.REGISTRATION) {
+            var sourceColumns = columnsByName(source);
+            if (!sourceColumns.keySet().equals(targetColumns.keySet())) {
+                throw new IllegalArgumentException("源 SQL 和目标 SQL 查询字段不一致，请核对结果列名或 AS 别名。源端独有 "
+                        + difference(sourceColumns, targetColumns) + "，目标端独有 " + difference(targetColumns, sourceColumns));
+            }
+            for (var column : source.resultColumns()) {
+                requireCompatibleTypes(column, targetColumns.get(column.columnName()));
+            }
+            var keys = source.keyOptions().stream().filter(option ->
+                    ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(target.keyOptions(), option.columnNames())).toList();
+            if (keys.isEmpty()) {
+                throw new IllegalArgumentException("两侧必须直接查询同一组完整主键或唯一索引并保留原名");
+            }
+            return new AnalyzedQueries(source, target, source.resultColumns(), keys);
+        }
+        // Older registrations could explicitly compare a subset of matching columns from different tables.
         var common = source.resultColumns().stream().filter(column -> {
             var other = targetColumns.get(column.columnName());
             return other != null && compatibleTypes(column, other);
@@ -189,9 +223,9 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     private record Inspection(ReplayDbCompareSqlAnalysis analysis,
                               ReplayDatabaseComparisonCustomSqlKeys.Projections projections) {}
 
-    private Inspection analyzeSide(String sql, String side) {
+    private static <T> T forSide(String side, Supplier<T> operation) {
         try {
-            return inspect(sql, true, List.of());
+            return operation.get();
         } catch (IllegalArgumentException exception) {
             throw new IllegalArgumentException(side + " SQL：" + exception.getMessage(), exception);
         } catch (ReplayBaseDatabaseUnavailableException exception) {
@@ -203,6 +237,18 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         Map<String, ReplayDbCompareSqlColumn> columns = new LinkedHashMap<>();
         analysis.resultColumns().forEach(column -> columns.put(column.columnName(), column));
         return columns;
+    }
+
+    private static List<String> difference(Map<String, ReplayDbCompareSqlColumn> left,
+                                           Map<String, ReplayDbCompareSqlColumn> right) {
+        return left.keySet().stream().filter(name -> !right.containsKey(name)).limit(12).toList();
+    }
+
+    private static void requireCompatibleTypes(ReplayDbCompareSqlColumn source, ReplayDbCompareSqlColumn target) {
+        if (!compatibleTypes(source, target)) {
+            throw new IllegalArgumentException("结果字段 " + source.columnName() + " 类型不兼容，源库 " + source.dataType()
+                    + "，目标库 " + target.dataType() + "，请统一两侧 SQL 的输出类型");
+        }
     }
 
     private static boolean compatibleTypes(ReplayDbCompareSqlColumn left, ReplayDbCompareSqlColumn right) {
@@ -233,6 +279,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
 
     public PreparedSql prepare(String sql, String targetSql, List<String> fieldNames,
                                List<String> resultKeyColumns, Long compareLimit) {
+        return prepare(sql, targetSql, fieldNames, resultKeyColumns, compareLimit, Validation.REGISTRATION);
+    }
+
+    /** Only for the saved definition read from the registration store, never a user-supplied draft. */
+    PreparedSql prepareStored(ReplayDbCompareCustomSql definition, List<String> fields, List<String> keys, Long limit) {
+        return prepare(definition.sql(), definition.targetSql(), fields, keys, limit, Validation.STORED);
+    }
+
+    private PreparedSql prepare(String sql, String targetSql, List<String> fieldNames,
+                                List<String> resultKeyColumns, Long compareLimit, Validation validation) {
         scopeCompiler.compile(null, compareLimit, List.of());
         if (compareLimit != null) {
             checkLegacyLimit(sql, targetSql == null ? "" : "源库 ");
@@ -243,8 +299,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         if (!selected.containsAll(keys)) {
             throw new IllegalArgumentException("结果比对键必须包含在所选比对字段中");
         }
-        var queries = targetSql == null ? AnalyzedQueries.shared(inspect(sql, false, keys).analysis())
-                : analyzePair(sql, targetSql, keys);
+        var queries = targetSql == null ? AnalyzedQueries.shared(inspect(parseSql(sql), validation, false, keys).analysis())
+                : analyzePair(sql, targetSql, keys, validation);
         if (!ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(queries.keyOptions(), keys)) {
             throw new IllegalArgumentException(queries.target() == null ? "结果比对键必须选择来源表一组完整主键或唯一索引字段"
                     : "所选结果比对键 " + keys + " 必须是两侧同名、类型兼容的一组完整主键或唯一索引字段");
@@ -260,10 +316,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             if (queries.target() != null) {
                 var targetColumn = targetColumns.get(name);
                 if (targetColumn == null) throw new IllegalArgumentException("目标库 SQL 结果字段不存在：" + name);
-                if (!compatibleTypes(column, targetColumn)) {
-                    throw new IllegalArgumentException("结果字段 " + name + " 类型不兼容，源库 " + column.dataType()
-                            + "，目标库 " + targetColumn.dataType() + "，请统一两侧 SQL 的输出类型");
-                }
+                requireCompatibleTypes(column, targetColumn);
             }
             fields.add(new ReplayDbCompareField(name, column.columnLabel(), column.ordinalPosition(),
                     false, fields.size() + 1, null, true));
@@ -589,6 +642,36 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 }
                 return rows.getString("table_comment");
             }
+        }
+    }
+
+    /** Validate the plan only. Do not run EXPLAIN ANALYZE or return driver text containing the submitted SQL. */
+    private static void explain(Connection connection, String sql) {
+        try (PreparedStatement plan = connection.prepareStatement("EXPLAIN SELECT * FROM (\n" + sql + "\n) result_q")) {
+            plan.setQueryTimeout(METADATA_TIMEOUT_SECONDS);
+            try (ResultSet ignored = plan.executeQuery()) {
+                // Only successful planning is required.
+            }
+        } catch (SQLException failure) {
+            String state = failure.getSQLState();
+            if (state != null && (state.startsWith("08") || "42501".equals(state) || "57014".equals(state))) {
+                throw new ReplayBaseDatabaseUnavailableException("BASE 母库 EXPLAIN 失败，请检查连接、权限和超时设置");
+            }
+            String code = state != null && state.matches("[0-9A-Z]{5}") ? state : "";
+            String reason = switch (code) {
+                case "42703" -> "查询字段在表中不存在，请检查列名和表别名";
+                case "42702" -> "字段名有歧义，请加上表别名";
+                case "42P01" -> "找不到引用的表或表别名";
+                case "42803" -> "聚合与分组不匹配，请检查 GROUP BY 和聚合函数";
+                case "42883" -> "找不到匹配的函数或运算符，请检查参数类型";
+                case "42804" -> "字段或表达式类型不匹配";
+                case "42601" -> "SQL 语法错误";
+                case "22012" -> "除数不能为零";
+                case "22P02" -> "字段值无法转换为指定类型";
+                default -> "请检查字段、分组和函数是否有效";
+            };
+            String detail = code.isEmpty() ? "" : "（SQLSTATE " + code + "）";
+            throw new IllegalArgumentException("BASE 母库 EXPLAIN 校验失败" + detail + "，" + reason);
         }
     }
 

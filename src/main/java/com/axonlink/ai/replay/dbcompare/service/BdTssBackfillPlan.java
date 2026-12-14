@@ -80,6 +80,9 @@ final class BdTssBackfillPlan {
         boolean sqlChanged = !previous.origSql().equals(desired.origSql()) || !previous.destSql().equals(desired.destSql());
         if (sqlChanged || !names(previous).equals(names(desired)) || !keys(previous).equals(keys(desired))) {
             selection = select(projectionRow, whereSql, previous, desired, sqlChanged);
+        } else if (current.customSql() != null && !details.isEmpty()) {
+            // Recheck a changed registration even when only its settings changed. Keep its saved SQL and field order.
+            select(projectionRow, whereSql, previous, desired, false);
         }
         int partition = entry.partitionNum() == previousPartition ? current.partitionNum() : entry.partitionNum();
         return new Update(current, entry, desired, selection, whereSql, partition, configurationName, List.copyOf(details));

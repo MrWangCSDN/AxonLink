@@ -117,7 +117,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
         var analyzer = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         var freshColumns = List.of(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn("id", "ID", "VARCHAR", 2));
         var analysis = new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(definition.sql(), "base_schema", "acct", "物理表名称", freshColumns, List.of("id"));
-        when(analyzer.prepare(definition.sql(), List.of("id"), List.of("id"), null)).thenReturn(
+        when(analyzer.prepareStored(definition, List.of("id"), List.of("id"), null)).thenReturn(
                 new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(analysis,
                         List.of(field("id", "ID", 2, false, 1)), registration.comparisonKey()));
         service.setCustomSqlAnalyzer(analyzer);
@@ -149,7 +149,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
         when(metadataService.inspectTables(List.of("acct"))).thenReturn(Map.of("acct", metadataFor(input)));
         var analyzer = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         service.setCustomSqlAnalyzer(analyzer);
-        when(analyzer.prepare(definition.sql(), definition.targetSql(), keys, keys, null))
+        when(analyzer.prepareStored(definition, keys, keys, null))
                 .thenThrow(new IllegalArgumentException("目标库的结果比对键已失效"));
         var blocked = assertThrows(ReplayDatabaseComparisonGenerationException.class,
                 () -> service.generate("secret", "secret", operator()));
@@ -163,7 +163,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
                 new ReplayDbCompareSqlAnalysis(refreshed.sql(), "base_schema", "acct", "账户", oldColumns, keys),
                 new ReplayDbCompareSqlAnalysis(refreshed.targetSql(), "base_schema", "old_acct", "旧账户", refreshedColumns, keys),
                 input.fields(), key);
-        doReturn(prepared).when(analyzer).prepare(definition.sql(), definition.targetSql(), keys, keys, null);
+        doReturn(prepared).when(analyzer).prepareStored(definition, keys, keys, null);
 
         var version = service.generate("secret", "secret", operator());
         var current = registrationDao.findAllActiveWithFields().get(0);
@@ -190,7 +190,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
         var analyzer = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         service.setCustomSqlAnalyzer(analyzer);
         when(metadataService.inspectTables(any())).thenReturn(Map.of("acct", new ReplayBaseMetadataSnapshot(true, "acct", "账户", List.of())));
-        when(analyzer.prepare(any(), any(), any(), any())).thenThrow(new IllegalArgumentException("SQL 输出列失效"));
+        when(analyzer.prepareStored(any(), any(), any(), any())).thenThrow(new IllegalArgumentException("SQL 输出列失效"));
         var invalid = service.validateAll(List.of(registration));
         assertFalse(invalid.valid());
         assertEquals("CUSTOM_SQL_INVALID", invalid.errors().get(0).status().name());
@@ -198,7 +198,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
         var wrongSource = new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(
                 "select id from other_acct", "base_schema", "other_acct", "另一表", List.of(), List.of("id"));
         doReturn(new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(wrongSource, registration.fields(),
-                registration.comparisonKey())).when(analyzer).prepare(any(), any(), any(), any());
+                registration.comparisonKey())).when(analyzer).prepareStored(any(), any(), any(), any());
         var mismatched = service.validateAll(List.of(registration));
         assertFalse(mismatched.valid());
         assertEquals("CUSTOM_SQL_INVALID", mismatched.errors().get(0).status().name());
@@ -206,7 +206,7 @@ class ReplayDatabaseComparisonVersionServiceTest {
         var wrongSchema = new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(
                 "select id from acct", "other_schema", "acct", "另一Schema同名表", List.of(), List.of("id"));
         doReturn(new ReplayDatabaseComparisonCustomSqlAnalyzer.PreparedSql(wrongSchema, registration.fields(),
-                registration.comparisonKey())).when(analyzer).prepare(any(), any(), any(), any());
+                registration.comparisonKey())).when(analyzer).prepareStored(any(), any(), any(), any());
         var changedSchema = service.validateAll(List.of(registration));
         assertFalse(changedSchema.valid());
         assertEquals("CUSTOM_SQL_INVALID", changedSchema.errors().get(0).status().name());
