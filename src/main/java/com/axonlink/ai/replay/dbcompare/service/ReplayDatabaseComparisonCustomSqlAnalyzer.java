@@ -24,6 +24,7 @@ import com.alibaba.druid.sql.ast.expr.SQLVariantRefExpr;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource.JoinType;
+import com.alibaba.druid.sql.ast.statement.SQLSubqueryTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLSelect;
 import com.alibaba.druid.sql.ast.statement.SQLSelectItem;
@@ -66,6 +67,8 @@ import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
+import static com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlKeys.sqlIdentifier;
+
 @Service
 public class ReplayDatabaseComparisonCustomSqlAnalyzer {
 
@@ -77,8 +80,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN, JoinType.FULL_OUTER_JOIN,
             JoinType.CROSS_JOIN, JoinType.COMMA, JoinType.NATURAL_JOIN, JoinType.NATURAL_INNER_JOIN,
             JoinType.NATURAL_LEFT_JOIN, JoinType.NATURAL_RIGHT_JOIN);
+    private static final Set<JoinType> GROUPED_JOINS = Set.of(JoinType.JOIN, JoinType.INNER_JOIN, JoinType.LEFT_OUTER_JOIN);
+    private static final Set<String> AGGREGATES = Set.of("SUM", "COUNT", "AVG", "MIN", "MAX");
     private static final Set<String> FUNCTIONS = Set.of(
-            "SUM", "COUNT", "AVG", "MIN", "MAX", "COALESCE", "NULLIF", "NVL", "CAST", "ROUND", "ABS",
+            "COALESCE", "NULLIF", "NVL", "CAST", "ROUND", "ABS",
             "TRUNC", "CEIL", "CEILING", "FLOOR", "CONCAT", "SUBSTR", "SUBSTRING", "TRIM", "LTRIM",
             "RTRIM", "UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "TO_CHAR", "TO_DATE", "TO_TIMESTAMP",
             "DATE_TRUNC", "EXTRACT");
@@ -133,7 +138,9 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 String tableComment = sourceTableComment(connection, schema, table);
                 if (table.equals(parsed.sourceTableName())) comment = tableComment;
             }
-            var outerNames = parsed.outerTables().stream().map(TableBinding::tableName).distinct().toList();
+            // A derived table exposes only its SELECT list. Its base relation was checked above like an EXISTS table.
+            var outerNames = parsed.outerTables().stream().filter(table -> !table.grouped())
+                    .map(TableBinding::tableName).distinct().toList();
             var outerMetadata = metadataService.inspectTables(connection, schema, outerNames, METADATA_TIMEOUT_SECONDS);
             ReplayBaseMetadataSnapshot source = outerMetadata.get(parsed.sourceTableName());
             if (source == null || !source.tableExists() || source.keyOptions().isEmpty()) {
@@ -402,7 +409,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         collectWhereExists(query.getWhere(), allowedSubqueries, filterTables);
         boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
-        List<TableBinding> outerTables = tableBindings(query, containsJoin);
+        List<TableBinding> outerTables = tableBindings(query, containsJoin, allowedSubqueries);
         Set<String> referencedTables = new LinkedHashSet<>();
         outerTables.forEach(table -> referencedTables.add(table.tableName()));
         referencedTables.addAll(filterTables);
@@ -410,15 +417,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             @Override
             public void preVisit(SQLObject object) {
                 if (object instanceof SQLSelect nested && nested != select && !allowedSubqueries.contains(nested)) {
-                    throw new IllegalArgumentException("仅支持外层 WHERE 中的单层 EXISTS/NOT EXISTS 子查询");
+                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 中的单层 EXISTS/NOT EXISTS 或 JOIN 右侧的单层分组汇总");
                 }
                 if (object instanceof SQLVariantRefExpr) {
                     throw new IllegalArgumentException("SQL 不支持参数占位符");
                 }
-                if (object instanceof SQLMethodInvokeExpr function
-                        && (function.getOwner() != null
-                        || !FUNCTIONS.contains(function.getMethodName().toUpperCase(Locale.ROOT)))) {
-                    throw new IllegalArgumentException("SQL 包含未支持的函数");
+                if (object instanceof SQLMethodInvokeExpr function) {
+                    String name = function.getMethodName().toUpperCase(Locale.ROOT);
+                    if (function.getOwner() != null || !(FUNCTIONS.contains(name) || AGGREGATES.contains(name))) {
+                        throw new IllegalArgumentException("SQL 包含未支持的函数");
+                    }
                 }
                 if (object instanceof SQLAggregateExpr aggregate
                         && (aggregate.getOver() != null || aggregate.getOverRef() != null)) {
@@ -471,13 +479,15 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         return sql.substring(start, end).trim();
     }
 
-    private static List<TableBinding> tableBindings(SQLSelectQueryBlock query, boolean traceResultKeys) {
+    private static List<TableBinding> tableBindings(SQLSelectQueryBlock query, boolean traceResultKeys,
+                                                     Set<SQLSelect> allowedSubqueries) {
         List<TableBinding> bindings = new ArrayList<>();
-        collectTables(query.getFrom(), traceResultKeys, bindings);
+        collectTables(query.getFrom(), traceResultKeys, bindings, allowedSubqueries);
         return bindings;
     }
 
-    private static void collectTables(SQLTableSource from, boolean traceResultKeys, List<TableBinding> bindings) {
+    private static void collectTables(SQLTableSource from, boolean traceResultKeys, List<TableBinding> bindings,
+                                      Set<SQLSelect> allowedSubqueries) {
         if (from instanceof SQLJoinTableSource join) {
             if (!JOIN_TYPES.contains(join.getJoinType()) || join.isAsof() || join.isGlobal()) {
                 throw new IllegalArgumentException("请使用标准 JOIN 或逗号关联基础表");
@@ -492,15 +502,24 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             if (traceResultKeys && join.getAlias() != null) {
                 throw new IllegalArgumentException("请分别给外层 JOIN 的基础表设置别名，以便识别登记表的结果键");
             }
-            collectTables(join.getLeft(), traceResultKeys, bindings);
-            collectTables(join.getRight(), traceResultKeys, bindings);
+            collectTables(join.getLeft(), traceResultKeys, bindings, allowedSubqueries);
+            if (traceResultKeys && join.getRight() instanceof SQLSubqueryTableSource derived) {
+                bindings.add(groupedJoin(join, derived));
+                allowedSubqueries.add(derived.getSelect());
+            } else {
+                collectTables(join.getRight(), traceResultKeys, bindings, allowedSubqueries);
+            }
             return;
         }
+        bindings.add(physicalTable(from, traceResultKeys));
+    }
+
+    private static TableBinding physicalTable(SQLTableSource from, boolean traceResultKeys) {
         if (!(from instanceof SQLExprTableSource source)
                 || !(source.getExpr() instanceof SQLIdentifierExpr identifier)
                 || source.getSampling() != null || source.getPartitionSize() != 0
                 || traceResultKeys && source.getColumnsDirect() != null && !source.getColumnsDirect().isEmpty()) {
-            throw new IllegalArgumentException("FROM 和 JOIN 须使用不带 Schema 的基础表，结果列别名请写在 SELECT 中");
+            throw new IllegalArgumentException("FROM 首表须为不带 Schema 的基础表，JOIN 右侧可用基础表或分组汇总子查询，列别名请写在 SELECT 中");
         }
         String name = SQLUtils.normalize(identifier.getName());
         String table = name.toLowerCase(Locale.ROOT);
@@ -508,11 +527,62 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 || identifier.getName().startsWith("\"") && !name.equals(table)) {
             throw new IllegalArgumentException("来源表必须使用普通小写表名");
         }
-        String qualifier = source.getAlias() == null ? table : ReplayDatabaseComparisonCustomSqlKeys.sqlIdentifier(source.getAlias());
-        bindings.add(new TableBinding(table, qualifier));
+        String qualifier = source.getAlias() == null ? table : sqlIdentifier(source.getAlias());
+        return new TableBinding(table, qualifier, Set.of(), Set.of());
     }
 
-    /** Only boolean WHERE leaves grant permission; structurally equal subqueries elsewhere must remain rejected. */
+    // Authorize this SELECT only. Nested SELECTs and every function are still checked by the whole-tree visitor.
+    private static TableBinding groupedJoin(SQLJoinTableSource join, SQLSubqueryTableSource derived) {
+        SQLSelect select = derived.getSelect();
+        if (!GROUPED_JOINS.contains(join.getJoinType()) || join.isNatural() || join.getCondition() == null
+                || !join.getUsing().isEmpty() || derived.getAlias() == null || !derived.getColumns().isEmpty()) {
+            throw new IllegalArgumentException("分组子查询请使用 LEFT JOIN 或 INNER JOIN，设置表别名并用 ON 关联");
+        }
+        if (select.getWithSubQuery() != null || !(select.getQuery() instanceof SQLSelectQueryBlock query)
+                || !(query.getFrom() instanceof SQLExprTableSource) || query.getDistionOption() != 0
+                || query.getOrderBy() != null || select.getOrderBy() != null) {
+            throw new IllegalArgumentException("JOIN 子查询仅支持从单张基础表分组汇总，不支持 WITH、UNION、排序或 DISTINCT");
+        }
+        validateClauses(select, query, false);
+        var base = physicalTable(query.getFrom(), true);
+        var group = query.getGroupBy();
+        if (group == null || group.getItems().isEmpty() || group.isWithCube() || group.isWithRollUp()
+                || group.isDistinct() || group.getHaving() != null) {
+            throw new IllegalArgumentException("JOIN 子查询须按基础表字段 GROUP BY 汇总，不支持 HAVING 或小计");
+        }
+        Set<String> keys = new HashSet<>();
+        for (var expression : group.getItems()) keys.add(groupColumn(expression, base.qualifier()));
+        Set<String> outputs = new HashSet<>();
+        Set<String> aggregates = new HashSet<>();
+        for (var item : query.getSelectList()) {
+            String alias = item.getAlias() == null ? null : sqlIdentifier(item.getAlias());
+            if (item.getExpr() instanceof SQLAggregateExpr aggregate
+                    && AGGREGATES.contains(aggregate.getMethodName().toUpperCase(Locale.ROOT))) {
+                if (alias == null) throw new IllegalArgumentException("JOIN 子查询的汇总列须通过 AS 指定别名");
+                aggregates.add(alias);
+            } else {
+                String name = groupColumn(item.getExpr(), base.qualifier());
+                if (!keys.contains(name)) throw new IllegalArgumentException("JOIN 子查询中未分组的字段须先汇总：" + name);
+                if (alias == null) alias = name;
+            }
+            if (!outputs.add(alias)) throw new IllegalArgumentException("JOIN 子查询的结果字段名重复：" + alias);
+        }
+        if (aggregates.isEmpty()) throw new IllegalArgumentException("JOIN 子查询须包含带别名的 SUM、COUNT、AVG、MIN 或 MAX");
+        return new TableBinding(base.tableName(), sqlIdentifier(derived.getAlias()),
+                Set.copyOf(outputs), Set.copyOf(aggregates));
+    }
+
+    private static String groupColumn(SQLExpr expression, String qualifier) {
+        if (expression instanceof SQLIdentifierExpr id) return sqlIdentifier(id.getName());
+        if (expression instanceof SQLPropertyExpr property && property.getOwner() instanceof SQLIdentifierExpr owner
+                && qualifier.equals(sqlIdentifier(owner.getName()))
+                && !"*".equals(property.getName())) {
+            return sqlIdentifier(property.getName());
+        }
+        throw new IllegalArgumentException("JOIN 子查询只可返回分组字段和带别名的汇总列");
+    }
+
+    /** Only boolean WHERE leaves grant permission for EXISTS, never structurally equal subqueries elsewhere. */
     private static void collectWhereExists(SQLExpr expression, Set<SQLSelect> allowed, Set<String> tables) {
         if (expression instanceof SQLExistsExpr exists) {
             SQLSelect nested = exists.getSubQuery();
@@ -543,7 +613,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     }
                 }
             });
-            tableBindings(query, false).forEach(table -> tables.add(table.tableName()));
+            tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
             allowed.add(nested);
             // Do not grant permissions inside this subquery: deeper SELECT nodes fail the whole-tree validation.
         } else if (expression instanceof SQLBinaryOpExpr binary && booleanConnector(binary.getOperator())) {
@@ -569,7 +639,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             throw new IllegalArgumentException("SQL 中不支持 OFFSET 或 FETCH，请使用外层 LIMIT 正整数");
         }
         if (!outer && (select.getLimit() != null || query.getLimit() != null)) {
-            throw new IllegalArgumentException("EXISTS 内层不支持 LIMIT");
+            throw new IllegalArgumentException("子查询内层不支持 LIMIT");
         }
         validateLimit(select.getLimit());
         validateLimit(query.getLimit());
@@ -699,7 +769,9 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
-    record TableBinding(String tableName, String qualifier) {}
+    record TableBinding(String tableName, String qualifier, Set<String> outputs, Set<String> aggregates) {
+        boolean grouped() { return !aggregates.isEmpty(); }
+    }
 
     record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
                      SQLSelect select, boolean containsJoin) {

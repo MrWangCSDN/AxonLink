@@ -742,6 +742,123 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                 .hasMessageContaining("目标").hasMessageContaining("空");
     }
 
+    private static final String GROUPED_JOIN = """
+            from acct_master a
+            left join (
+                select f.account_id, sum(f.amount) as delta
+                from details f where f.amount > 0 group by f.account_id
+            ) g on a.tenant_id = g.account_id
+            """;
+
+    @Test
+    void groupedAdjustmentsAndNotExistsPreserveTheFirstTableAndItsDirectKey() throws Exception {
+        joinedMetadata("amount", "integer");
+        columns("tenant_id", "amount");
+        String sql = "select a.tenant_id as tenant_id, (a.amount + coalesce(g.delta, 0)) as amount "
+                + GROUPED_JOIN + """
+                where not exists (select 1 from extra b where b.tenant_id=a.tenant_id)
+                  and not exists (select 1 from extra c where c.tenant_id=a.tenant_id and c.tenant_id=1)
+                  and not exists (select 1 from other d where d.tenant_id=a.tenant_id)
+                  and not exists (select 1 from payments e where e.tenant_id=a.tenant_id)""";
+        var analysis = analyzer.analyze(sql + ";");
+        assertThat(analysis.sourceTableName()).isEqualTo("acct_master");
+        assertThat(analysis.sql()).isEqualTo(sql);
+        assertThat(analysis.candidateKeyColumns()).containsExactly("tenant_id");
+        assertThat(analysis.resultColumns()).extracting("columnName").containsExactly("tenant_id", "amount");
+        var names = ArgumentCaptor.forClass(String.class);
+        verify(tableStatement, times(5)).setString(eq(2), names.capture());
+        assertThat(names.getAllValues()).containsExactly("acct_master", "details", "extra", "other", "payments");
+        var fields = List.of("tenant_id", "amount");
+        var keys = List.of("tenant_id");
+        var pair = analyzer.prepare(sql, "select tenant_id,amount from acct_master", fields, keys, null);
+        assertThat(pair.comparisonKey().columnNames()).isEqualTo(keys);
+        var stored = new ReplayDbCompareCustomSql(sql, "acct_master", analysis.resultColumns());
+        assertThat(analyzer.prepareStored(stored, fields, keys, null).analysis().sql()).isEqualTo(sql);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"sum(f.amount)", "avg(f.amount)", "max(f.amount)", "min(f.amount)", "count(*)"})
+    void groupedAliasIsVisibleButUnprojectedDetailColumnsAreNot(String aggregate) throws Exception {
+        joinedMetadata("tenant_id", "integer");
+        columns("tenant_id", "amount");
+        String sql = "select tenant_id, a.amount + g.delta as amount "
+                + GROUPED_JOIN.replace("left join", "inner join").replace("sum(f.amount)", aggregate);
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("tenant_id");
+        String collision = sql.replace("select f.account_id", "select f.account_id as tenant_id")
+                .replace("g.account_id", "g.tenant_id");
+        assertThatThrownBy(() -> analyzer.analyze(collision)).hasMessageContaining("首表");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"g.delta", "coalesce(g.delta,0)", "a.amount + g.account_id", "a.amount + g.amount",
+            "a.amount + g.missing", "a.amount + delta", "g.*"})
+    void onlyQualifiedGroupedTotalsCanParticipateInMainTableCalculations(String expression) throws Exception {
+        joinedMetadata("amount", "integer");
+        columns("tenant_id", "amount");
+        assertThatThrownBy(() -> analyzer.analyze("select a.tenant_id," + expression + " as amount " + GROUPED_JOIN))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("首表");
+    }
+
+    @Test
+    void groupedJoinChecksThePhysicalDetailTableBeforeExplainingTheQuery() throws Exception {
+        var bound = trackCatalogLookup();
+        when(tableRows.next()).thenAnswer(call -> !"details".equals(bound.get()));
+        String sql = "select a.tenant_id, a.amount + g.delta as amount " + GROUPED_JOIN;
+        assertThatThrownBy(() -> analyzer.analyze(sql)).hasMessageContaining("不存在来源表：details");
+        verifyNoInteractions(metadataService, queryStatement);
+    }
+
+    @Test
+    void groupedAliasesRespectQuotingAndDoNotExposeOtherGroupsKeys() throws Exception {
+        joinedMetadata("amount", "integer");
+        columns("tenant_id", "amount");
+        String sql = """
+                select a.tenant_id, coalesce("GroupA"."Delta",0) + a.amount + g2.num as amount
+                from acct_master a join (
+                    select f.account_id as ref, sum(f.amount) as "Delta" from details f group by f.account_id
+                ) "GroupA" on "GroupA".ref=a.tenant_id
+                left outer join (
+                    select b.account_id, count(*) as num from details b group by b.account_id
+                ) g2 on g2.account_id=a.tenant_id""";
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("tenant_id");
+        verify(tableStatement).setString(2, "details");
+        assertThatThrownBy(() -> analyzer.analyze(sql.replace("g2.num", "g2.account_id")))
+                .hasMessageContaining("首表");
+        assertThatThrownBy(() -> analyzer.analyze(sql.replace("\"Delta\"", "delta").replace("g2.num", "g2.delta")))
+                .hasMessageContaining("首表");
+    }
+
+    @Test
+    void groupedCalculationCannotImpersonateAKeyAndDoesNotAuthorizeOtherTables() throws Exception {
+        joinedMetadata("amount", "integer");
+        columns("tenant_id", "amount");
+        assertThatThrownBy(() -> analyzer.analyze("select a.tenant_id + g.delta as tenant_id,a.amount " + GROUPED_JOIN))
+                .hasMessageContaining("主键缺少 tenant_id");
+        assertThatThrownBy(() -> analyzer.analyze("select a.tenant_id, a.amount + g.delta + x.tenant_id as amount "
+                + GROUPED_JOIN + "join extra x on x.tenant_id=a.tenant_id")).hasMessageContaining("首表");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "select * from details", "select account_id,amount from details",
+            "select account_id,sum(amount) from details group by account_id",
+            "select account_id,sum(amount) as account_id from details group by account_id",
+            "select account_id,sum(amount) as delta from other_schema.details group by account_id",
+            "select account_id,sum(amount) as delta from details group by account_id limit 1",
+            "select account_id,sum(amount) as delta from details group by account_id for update",
+            "select account_id,sum(amount) as delta from details where amount=? group by account_id",
+            "select account_id,sum(unsafe_fn(amount)) as delta from details group by account_id",
+            "select account_id,sum(amount) over () as delta from details group by account_id",
+            "select account_id,sum(amount) as delta from details where exists(select 1 from x) group by account_id",
+            "select account_id,sum(amount) as delta from (select * from details) f group by account_id",
+            "select account_id,sum(amount) as delta from details group by account_id union select 1,2"
+    })
+    void groupedJoinDoesNotAllowArbitrarySubqueriesOrUnsafeInnerClauses(String inner) {
+        String sql = "select a.tenant_id from acct_master a left join (" + inner + ") g on a.tenant_id=g.account_id";
+        assertThatThrownBy(() -> analyzer.analyze(sql)).isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
+    }
+
     private void joinedMetadata(String detailKeyName, String detailKeyType) throws SQLException {
         var first = new ReplayBaseMetadataSnapshot(true, "acct_master", null, List.of(
                 new ReplayBaseColumnOption("tenant_id", null, "integer", 1, true, 1),

@@ -1,5 +1,6 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
+import com.alibaba.druid.sql.ast.SQLExpr;
 import com.alibaba.druid.sql.ast.expr.SQLAllColumnExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
 import com.alibaba.druid.sql.ast.expr.SQLMethodInvokeExpr;
@@ -106,10 +107,25 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                 && table.getColumnsDirect() != null && !table.getColumnsDirect().isEmpty()) {
             throw new IllegalArgumentException("请在 SELECT 中指定别名，不能在 FROM 中重命名首表字段");
         }
+        Map<String, Set<String>> grouped = new HashMap<>();
+        for (var table : parsed.outerTables()) {
+            if (table.grouped()) grouped.put(table.qualifier(), table.aggregates());
+        }
         var visitor = new PGASTVisitorAdapter() {
+            private boolean mainColumn;
+            private boolean groupedTotal;
+
+            void check(SQLExpr expression) {
+                mainColumn = groupedTotal = false;
+                expression.accept(this);
+                if (groupedTotal && !mainColumn) {
+                    throw new IllegalArgumentException("分组汇总列须与外层 FROM 首表字段在同一结果表达式中计算，不能单独输出");
+                }
+            }
+
             private void requireColumn(boolean valid, String name) {
                 if (!valid) throw new IllegalArgumentException("查询字段 " + name + " 不属于外层 FROM 首表 "
-                        + first.tableName() + " 或在表中不存在，请使用首表字段。关联表仅可用于筛选");
+                        + first.tableName() + " 或在表中不存在。关联表只可用于筛选，分组汇总列可与首表字段共同计算");
             }
 
             @Override public boolean visit(SQLIdentifierExpr column) {
@@ -120,14 +136,20 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                     return false;
                 }
                 requireColumn(visible.contains(sqlIdentifier(column.getName())), column.getName());
+                mainColumn = true;
                 return false;
             }
 
             @Override public boolean visit(SQLPropertyExpr column) {
-                requireColumn(column.getOwner() instanceof SQLIdentifierExpr owner
-                        && first.qualifier().equals(sqlIdentifier(owner.getName()))
-                        && ("*".equals(column.getName()) || columns.contains(sqlIdentifier(column.getName()))),
-                        column.getName());
+                String qualifier = column.getOwner() instanceof SQLIdentifierExpr owner ? sqlIdentifier(owner.getName()) : "";
+                String name = sqlIdentifier(column.getName());
+                if (grouped.getOrDefault(qualifier, Set.of()).contains(name)) {
+                    groupedTotal = true;
+                } else {
+                    requireColumn(first.qualifier().equals(qualifier) && ("*".equals(name) || columns.contains(name)),
+                            column.toString());
+                    if (!"*".equals(name)) mainColumn = true;
+                }
                 return false;
             }
 
@@ -144,7 +166,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
             if (joined && item.getExpr() instanceof SQLAllColumnExpr star && star.getOwner() == null) {
                 throw new IllegalArgumentException("多表查询请使用外层 FROM 首表的别名.* 或逐列指定首表字段");
             }
-            item.getExpr().accept(visitor);
+            visitor.check(item.getExpr());
         }
     }
 
@@ -162,11 +184,16 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
             TableBinding first, Map<String, ReplayBaseMetadataSnapshot> metadata) {
         if (!(from instanceof SQLJoinTableSource join)) {
             TableBinding table = tables.next();
+            var columns = new HashMap<String, JoinedColumn>();
+            if (table.grouped()) {
+                // Raw detail columns are not visible outside the subquery, even in a self join.
+                table.outputs().forEach(name -> columns.put(name, new JoinedColumn(null, false)));
+                return columns;
+            }
             var snapshot = metadata.get(table.tableName());
             if (snapshot == null || !snapshot.tableExists()) {
                 throw new IllegalArgumentException("缺少外层关联表的结构：" + table.tableName());
             }
-            var columns = new HashMap<String, JoinedColumn>();
             for (var column : snapshot.columns()) {
                 columns.put(column.columnName(), new JoinedColumn(column.dataType(), table.equals(first)));
             }
