@@ -59,7 +59,7 @@ class DiiSlowSqlOptimizeDaoTest {
     @Test @DisplayName("upsert 重复键：刷新 R0/工号/姓名/内容 并清 reappeared，仍只有一行")
     void upsertOnDuplicateRefreshes() {
         dao.upsertOptimized("svcA", "h1", "20260601-1", "1001", "张三", "加索引", LocalDateTime.now());
-        dao.flagReappeared("svcA", "h1", "20260701-1", LocalDateTime.now());
+        dao.flagReappeared("svcA", "h1", "20260601-1", null, "20260701-1", LocalDateTime.now());
         dao.upsertOptimized("svcA", "h1", "20260701-1", "1002", "李四", "改写 SQL 去掉全表扫描", LocalDateTime.now());
         Map<String, Object> rec = dao.findByKey("svcA", "h1");
         assertEquals("OPTIMIZED", rec.get("status"));
@@ -70,24 +70,23 @@ class DiiSlowSqlOptimizeDaoTest {
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM dii_slow_sql_optimization", Integer.class));
     }
 
-    @Test @DisplayName("flagReappeared：翻 REGRESSED 记 reappeared，取更晚者，不回退")
-    void flagReappearedTakesLatest() {
+    @Test @DisplayName("flagReappeared：按预期值更新，过期的复现结果不能覆盖新记录")
+    void flagReappearedChecksPreviousValue() {
         dao.upsertOptimized("svcA", "h1", "20260601-1", "1001", "张三", "加索引", LocalDateTime.now());
-        assertEquals(1, dao.flagReappeared("svcA", "h1", "20260701-1", LocalDateTime.now()));
+        assertEquals(1, dao.flagReappeared("svcA", "h1", "20260601-1", null, "20260701-1", LocalDateTime.now()));
         Map<String, Object> rec = dao.findByKey("svcA", "h1");
         assertEquals("REGRESSED", rec.get("status"));
         assertEquals("20260701-1", rec.get("reappeared_round"));
-        dao.flagReappeared("svcA", "h1", "20260801-1", LocalDateTime.now());
-        assertEquals("20260801-1", dao.findByKey("svcA", "h1").get("reappeared_round"));
-        dao.flagReappeared("svcA", "h1", "20260705-1", LocalDateTime.now());   // 更早不回退
-        assertEquals("20260801-1", dao.findByKey("svcA", "h1").get("reappeared_round"));
+        assertEquals(1, dao.flagReappeared("svcA", "h1", "20260601-1", "20260701-1", "20260501-1", LocalDateTime.now()));
+        assertEquals(0, dao.flagReappeared("svcA", "h1", "20260601-1", "20260701-1", "20260801-1", LocalDateTime.now()));
+        assertEquals("20260501-1", dao.findByKey("svcA", "h1").get("reappeared_round"));
     }
 
-    @Test @DisplayName("flagReappeared：R <= R0 时不匹配（防误报），返回 0")
+    @Test @DisplayName("flagReappeared：同轮或锚点变化不更新")
     void flagReappearedGuardsByRound() {
         dao.upsertOptimized("svcA", "h1", "20260601-1", "1001", "张三", "加索引", LocalDateTime.now());
-        assertEquals(0, dao.flagReappeared("svcA", "h1", "20260601-1", LocalDateTime.now())); // 同轮
-        assertEquals(0, dao.flagReappeared("svcA", "h1", "20260501-1", LocalDateTime.now())); // 更早
+        assertEquals(0, dao.flagReappeared("svcA", "h1", "20260601-1", null, "20260601-1", LocalDateTime.now()));
+        assertEquals(0, dao.flagReappeared("svcA", "h1", "20260501-1", null, "20260701-1", LocalDateTime.now()));
         assertEquals("OPTIMIZED", dao.findByKey("svcA", "h1").get("status"));
     }
 

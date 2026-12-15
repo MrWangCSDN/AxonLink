@@ -72,21 +72,16 @@ public class DiiSlowSqlOptimizeDao {
                 "  FROM dii_slow_sql_optimization");
     }
 
-    /**
-     * 检测到又出现：置 REGRESSED，reappeared_round 取更晚者（不回退）。
-     * 仅当 {@code reappearedRound > optimized_round}（字符串序）时匹配——防同轮/历史轮误报。
-     * @return 受影响行数（1=命中并更新；0=未命中或轮次不满足）
-     */
-    public int flagReappeared(String serviceName, String abstractHash, String reappearedRound, LocalDateTime now) {
+    /** 服务层按导入时间判断复现，写入前核对原锚点和上一次复现轮次。 */
+    public int flagReappeared(String serviceName, String abstractHash, String optimizedRound,
+                              String previousRound, String reappearedRound, LocalDateTime now) {
         return jdbc.update(
                 "UPDATE dii_slow_sql_optimization " +
-                "   SET status = ?, " +
-                "       reappeared_round = CASE WHEN reappeared_round IS NULL OR ? > reappeared_round " +
-                "                               THEN ? ELSE reappeared_round END, " +
-                "       updated_at = ? " +
-                " WHERE service_name = ? AND abstract_hash = ? AND ? > optimized_round",
-                STATUS_REGRESSED, reappearedRound, reappearedRound, Timestamp.valueOf(now),
-                serviceName, abstractHash, reappearedRound);
+                "   SET status = ?, reappeared_round = ?, updated_at = ? " +
+                " WHERE service_name = ? AND abstract_hash = ? AND optimized_round = ? AND optimized_round <> ? " +
+                "   AND (reappeared_round = ? OR (reappeared_round IS NULL AND ? IS NULL))",
+                STATUS_REGRESSED, reappearedRound, Timestamp.valueOf(now),
+                serviceName, abstractHash, optimizedRound, reappearedRound, previousRound, previousRound);
     }
 
     // ── 优化路线（dii_slow_sql_optimize_history，追加不删，审计每次优化）──
@@ -118,14 +113,17 @@ public class DiiSlowSqlOptimizeDao {
                 optimizedBy, optimizedByName, note, Timestamp.valueOf(now), serviceName, abstractHash);
     }
 
-    /** 导入检测到该 SQL 又出现：把最新一条路线回填 reappeared_round（取更晚者），留"这次优化失败"的铁证。 */
-    public int stampLatestHistoryReappeared(String serviceName, String abstractHash, String reappearedRound) {
+    /** 只回填仍对应当前优化记录的最新一条路线。 */
+    public int stampLatestHistoryReappeared(String serviceName, String abstractHash,
+                                            String optimizedRound, String reappearedRound) {
         return jdbc.update(
                 "UPDATE dii_slow_sql_optimize_history " +
-                "   SET reappeared_round = CASE WHEN reappeared_round IS NULL OR ? > reappeared_round " +
-                "                               THEN ? ELSE reappeared_round END " +
-                " WHERE id = " + LATEST_HISTORY_ID,
-                reappearedRound, reappearedRound, serviceName, abstractHash);
+                "   SET reappeared_round = ? WHERE id = " + LATEST_HISTORY_ID +
+                "   AND optimized_round = ? AND revoked_at IS NULL " +
+                "   AND EXISTS (SELECT 1 FROM dii_slow_sql_optimization WHERE service_name = ? " +
+                "               AND abstract_hash = ? AND optimized_round = ? AND reappeared_round = ?)",
+                reappearedRound, serviceName, abstractHash, optimizedRound,
+                serviceName, abstractHash, optimizedRound, reappearedRound);
     }
 
     /** 撤销优化：把撤销人(工号/姓名)与时间记到最新一条路线上——审计留痕，路线不删。 */

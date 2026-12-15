@@ -135,7 +135,7 @@ public class DiiSlowSqlDao {
     /**
      * 「重复出现轮次」底料：排除指定轮次后，库中每个 (service_name, abstract_hash)
      * 出现过的轮次集合。键 = {@code service_name + "\n" + abstract_hash}（与导入聚合键一致），
-     * 值 = 升序轮次集合（TreeSet 自然序，轮次形如 20260103-20260107 字符串序即时间序）。
+     * 值 = 轮次名称集合（TreeSet 自然序，仅用于展示重复记录）。
      */
     public Map<String, TreeSet<String>> roundsByKeyExcluding(String excludeRound) {
         List<Map<String, Object>> rows = jdbc.queryForList(
@@ -321,13 +321,14 @@ public class DiiSlowSqlDao {
                 "SELECT DISTINCT biz_type FROM dii_slow_sql ORDER BY biz_type", String.class);
     }
 
-    /** 全部轮次（升序）→ 页面轮次下拉。 */
+    /** 全部轮次按导入时间升序，同一秒导入时按最大行 ID 排序。 */
     public List<String> distinctRoundsSorted() {
-        return jdbc.queryForList("SELECT DISTINCT round FROM dii_slow_sql ORDER BY round", String.class);
+        return jdbc.queryForList(
+                "SELECT round FROM dii_slow_sql GROUP BY round ORDER BY MAX(imported_at), MAX(id)", String.class);
     }
 
     /**
-     * 概览仪表盘：按轮次聚合最近 {@code lastN} 轮（升序）。
+     * 概览仪表盘：按轮次聚合最近导入的 {@code lastN} 轮（导入时间升序）。
      * 每行 {round, total(问题数=聚合行数), repeat_cnt(重复出现=repeat_rounds非空),
      * wl_applying(白名单申请中), wl_approved(已申请白名单)}——白名单谓词与大屏其他图同口径。
      */
@@ -337,7 +338,7 @@ public class DiiSlowSqlDao {
                 "       SUM(CASE WHEN repeat_rounds IS NOT NULL AND repeat_rounds <> '' THEN 1 ELSE 0 END) AS repeat_cnt, " +
                 "       SUM(CASE WHEN " + DiiDashboardDao.wlApplying("") + " THEN 1 ELSE 0 END) AS wl_applying, " +
                 "       SUM(CASE WHEN " + DiiDashboardDao.wlApproved("") + " THEN 1 ELSE 0 END) AS wl_approved " +
-                "  FROM dii_slow_sql GROUP BY round ORDER BY round");
+                "  FROM dii_slow_sql GROUP BY round ORDER BY MAX(imported_at), MAX(id)");
         int n = Math.max(1, lastN);
         return all.size() <= n ? all : new ArrayList<>(all.subList(all.size() - n, all.size()));
     }
@@ -421,11 +422,12 @@ public class DiiSlowSqlDao {
 
     // ── 已优化状态（被 SlowSqlOptimizeService 调）──
 
-    /** 该 (微服务, 抽象SQL) 当前最新出现的轮次 = 打标锚定 R0；无行返回 null。 */
-    public String maxRoundByServiceAndHash(String serviceName, String abstractHash) {
-        return jdbc.queryForObject(
-                "SELECT MAX(round) FROM dii_slow_sql WHERE service_name = ? AND abstract_hash = ?",
-                String.class, serviceName, abstractHash);
+    /** 校验指定轮次是否包含该 (微服务, 抽象SQL)。 */
+    public boolean containsInRound(String serviceName, String abstractHash, String round) {
+        Long n = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM dii_slow_sql WHERE service_name = ? AND abstract_hash = ? AND round = ?",
+                Long.class, serviceName, abstractHash, round);
+        return n != null && n > 0;
     }
 
     /** 把优化态（状态 + R0 + 又现轮次）按 (微服务, 抽象SQL) 盖到所有轮次的行（跨轮一致）。 */
@@ -436,6 +438,15 @@ public class DiiSlowSqlDao {
                 "UPDATE dii_slow_sql SET optimize_status = ?, optimized_round = ?, reappeared_round = ? " +
                 " WHERE service_name = ? AND abstract_hash = ?",
                 optimizeStatus, optimizedRound, reappearedRound, serviceName, abstractHash);
+    }
+
+    public void inheritCurrentOptimization(String serviceName, String abstractHash) {
+        String source = " FROM dii_slow_sql_optimization WHERE service_name = ? AND abstract_hash = ?";
+        jdbc.update("UPDATE dii_slow_sql SET optimize_status = (SELECT status" + source + "), " +
+                        "optimized_round = (SELECT optimized_round" + source + "), " +
+                        "reappeared_round = (SELECT reappeared_round" + source + ") " +
+                        "WHERE service_name = ? AND abstract_hash = ?",
+                serviceName, abstractHash, serviceName, abstractHash, serviceName, abstractHash, serviceName, abstractHash);
     }
 
     /** 取消已优化：清空该 (微服务, 抽象SQL) 所有轮次行的 3 冗余列。 */

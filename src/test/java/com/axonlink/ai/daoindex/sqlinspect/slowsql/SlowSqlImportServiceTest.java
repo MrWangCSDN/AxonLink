@@ -100,7 +100,8 @@ class SlowSqlImportServiceTest {
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY, service_name VARCHAR(128) NOT NULL,"
                 + "abstract_hash CHAR(64) NOT NULL, optimized_round VARCHAR(20) NOT NULL,"
                 + "optimized_by VARCHAR(100), optimized_by_name VARCHAR(64), optimize_note VARCHAR(200),"
-                + "optimized_at DATETIME NOT NULL, reappeared_round VARCHAR(20))");
+                + "optimized_at DATETIME NOT NULL, reappeared_round VARCHAR(20),"
+                + "revoked_by VARCHAR(100), revoked_by_name VARCHAR(64), revoked_at DATETIME)");
         dao = new DiiSlowSqlDao(jdbc);
         service = importService(dao);
     }
@@ -349,6 +350,30 @@ class SlowSqlImportServiceTest {
     }
 
     @Test
+    void reimportMakesAnOlderNamedBatchLatestWithinItsPrefix() throws IOException {
+        String first = "BX1201";
+        String anchor = "bx1208";
+        String other = "uat1119";
+        var input = file("csv", HEADERS, new Object[]{"svcA", SQL, "params", "100ms", "source", 12});
+        service.importFile(input, "test", first);
+        service.importFile(input, "test", anchor);
+        var optimization = new SlowSqlOptimizeService(new DiiSlowSqlOptimizeDao(jdbc), dao,
+                new DiiWhitelistApplicationDao(jdbc));
+        optimization.mark("svcA", sqlHash(), "user", "用户", "加索引", anchor);
+
+        assertEquals(0, service.importFile(input, "test", other).get("reappearedHit"));
+        assertEquals("OPTIMIZED", row("svcA", other).get("optimize_status"));
+        assertEquals(0, service.importFile(input, "test", anchor).get("reappearedHit"));
+        assertEquals("OPTIMIZED", row("svcA", anchor).get("optimize_status"));
+        assertEquals(1, service.importFile(input, "test", first).get("reappearedHit"));
+        assertEquals(List.of(other, anchor, first), dao.distinctRoundsSorted());
+        assertEquals(first, row("svcA", first).get("reappeared_round"));
+        assertEquals(first, optimization.listHistory("svcA", sqlHash()).get(0).get("reappeared_round"));
+        assertThrows(IllegalArgumentException.class,
+                () -> optimization.mark("svcA", sqlHash(), "user", "用户", "改写", anchor));
+    }
+
+    @Test
     void rollsBackExistingRoundWhenLaterInsertChunkFails() throws IOException {
         insertExisting("svcA", ROUND);
         List<Map<String, Object>> before = roundRows(ROUND);
@@ -394,7 +419,7 @@ class SlowSqlImportServiceTest {
         jdbc.update("INSERT INTO dii_slow_sql (service_name, abstract_sql, abstract_hash, max_time_cost_ms, "
                         + "max_time_cost_raw, exec_params, source_location, exec_count, round, imported_at) "
                         + "VALUES (?, ?, ?, 900, '900ms', 'old-params', 'old-source', 9, ?, ?)",
-                serviceName, SQL, sqlHash(), round, Timestamp.valueOf(LocalDateTime.of(2026, 11, 1, 10, 0)));
+                serviceName, SQL, sqlHash(), round, Timestamp.valueOf(LocalDateTime.now().minusDays(1)));
     }
 
     private Map<String, Object> row(String serviceName, String round) {

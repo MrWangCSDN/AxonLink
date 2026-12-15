@@ -75,7 +75,7 @@ public class SlowSqlAiReportService {
                            COUNT(*) AS total
                       FROM dii_slow_sql s LEFT JOIN dii_slow_sql_ai_round m ON m.round_name=s.round
                      GROUP BY s.round, m.source_version, m.environment, m.week_start
-                     ORDER BY s.round DESC LIMIT ? OFFSET ?
+                     ORDER BY MAX(s.imported_at) DESC, MAX(s.id) DESC LIMIT ? OFFSET ?
                     """, size, offset);
             return Map.of("total", total, "items", items, "page", page, "size", size);
         });

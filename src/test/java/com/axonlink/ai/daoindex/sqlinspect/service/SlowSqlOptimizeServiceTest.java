@@ -16,6 +16,8 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 
 @DisplayName("SlowSqlOptimizeService —— 打标(工号/姓名/内容)/跨轮次未生效检测")
 class SlowSqlOptimizeServiceTest {
@@ -36,6 +38,7 @@ class SlowSqlOptimizeServiceTest {
         jdbc.execute("CREATE TABLE dii_slow_sql ("
                 + "id BIGINT AUTO_INCREMENT PRIMARY KEY, service_name VARCHAR(128) NOT NULL,"
                 + "abstract_hash CHAR(64) NOT NULL, round VARCHAR(20) NOT NULL,"
+                + "imported_at DATETIME NOT NULL DEFAULT '2026-12-10 10:00:00',"
                 + "whitelist_status VARCHAR(20) DEFAULT NULL,"
                 + "optimize_status VARCHAR(20) DEFAULT NULL, optimized_round VARCHAR(20) DEFAULT NULL,"
                 + "reappeared_round VARCHAR(20) DEFAULT NULL)");
@@ -72,7 +75,7 @@ class SlowSqlOptimizeServiceTest {
                 "FROM dii_slow_sql WHERE service_name=? AND abstract_hash=? AND round=?", svc, hash, round);
     }
 
-    @Test @DisplayName("mark：写真身 OPTIMIZED，R0=MAX(round)，冗余列同步到所有轮次行")
+    @Test @DisplayName("mark：以最新导入轮次为锚点，冗余列同步到所有轮次行")
     void markSetsOptimizedAndSyncs() {
         insertRow("svcA", "h1", "20260601-1");
         insertRow("svcA", "h1", "20260615-1");
@@ -90,6 +93,49 @@ class SlowSqlOptimizeServiceTest {
     @Test @DisplayName("mark：SQL 不在池中 → 抛 IllegalArgumentException")
     void markThrowsWhenNotInPool() {
         assertThrows(IllegalArgumentException.class, () -> service.mark("nope", "hX", "1001", "张三", "加索引"));
+    }
+
+    @Test
+    void eachPrefixHasItsOwnLatestRoundAndEditingPreservesTheAnchor() {
+        insertRow("svcA", "h1", "BX1220");
+        insertRow("svcA", "h1", "bx1201-bx1208");
+        insertRow("svcA", "h1", "uat1116～uat1119");
+        assertThrows(IllegalArgumentException.class,
+                () -> service.mark("svcA", "h1", "1001", "张三", "加索引", "BX1220"));
+        assertEquals("bx1201-bx1208", service.mark("svcA", "h1", "1001", "张三", "加索引", "bx1201-bx1208"));
+        assertEquals("bx1201-bx1208", service.mark("svcA", "h1", "1002", "李四", "编辑", "uat1116～uat1119"));
+        assertEquals("bx1201-bx1208", service.listHistory("svcA", "h1").get(0).get("optimized_round"));
+        assertEquals("bx1201-bx1208", row("svcA", "h1", "uat1116～uat1119").get("optimized_round"));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.revoke("svcA", "h1", "1002", "李四", "BX1220"));
+        service.revoke("svcA", "h1", "1002", "李四", "bx1201-bx1208");
+        assertNull(optimizeDao.findByKey("svcA", "h1"));
+    }
+
+    @Test
+    void historicalRoundCannotBeUsedWhenNewerRoundLacksThisSql() {
+        insertRow("svcA", "h1", "20261205");
+        insertRow("svcA", "h2", "20261201");
+        insertRow("svcB", "h1", "20261201");
+        for (String invalidRound : List.of("20261205", "20261201", "missing", " ")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> service.mark("svcA", "h1", "1001", "张三", "加索引", invalidRound));
+        }
+        assertThrows(IllegalArgumentException.class, () -> service.mark("svcA", "h1", "1001", "张三", "加索引"));
+        assertNull(optimizeDao.findByKey("svcA", "h1"));
+    }
+
+    @Test
+    void legacyRequestUsesTheLastImportedRoundAndReimportChangesTheLatest() {
+        insertRow("svcA", "h1", "bx1201");
+        insertRow("svcA", "h1", "bx1220");
+        jdbc.update("UPDATE dii_slow_sql SET imported_at='2026-12-11 10:00:00' WHERE round='bx1201'");
+        assertEquals("bx1201", service.mark("svcA", "h1", "1001", "张三", "加索引"));
+        jdbc.update("UPDATE dii_slow_sql SET imported_at='2026-12-12 10:00:00' WHERE round='bx1220'");
+        assertEquals(1, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1220"));
+        assertEquals("bx1220", service.mark("svcA", "h1", "1001", "张三", "改写", "bx1220"));
+        assertEquals(2, service.listHistory("svcA", "h1").size());
+        assertNull(optimizeDao.findByKey("svcA", "h1").get("reappeared_round"));
     }
 
     @Test @DisplayName("优化路线：首标追加1条；仍OPTIMIZED时编辑=更新最新不追加")
@@ -212,14 +258,68 @@ class SlowSqlOptimizeServiceTest {
         assertEquals("20260629-1", row("svcA", "h1", "20260629-1").get("reappeared_round"));
     }
 
-    @Test @DisplayName("同轮/更早轮重导 → 不误报，reappearedHit=0")
+    @Test @DisplayName("同轮或更早导入的轮次不误报")
     void sameOrEarlierRoundNoRegress() {
         insertRow("svcA", "h1", "20260615-1");
         service.mark("svcA", "h1", "1001", "张三", "加索引");
         assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "20260615-1"));
-        insertRow("svcA", "h1", "20260601-1");
-        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "20260601-1"));
+        insertRow("svcA", "h1", "20260701-1");
+        jdbc.update("UPDATE dii_slow_sql SET imported_at='2026-12-09 10:00:00' WHERE round='20260701-1'");
+        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "20260701-1"));
         assertEquals("OPTIMIZED", optimizeDao.findByKey("svcA", "h1").get("status"));
+    }
+
+    @Test
+    void otherEnvironmentInheritsWithoutRegressing() {
+        insertRow("svcA", "h1", "bx1201-bx1208");
+        service.mark("svcA", "h1", "1001", "张三", "加索引");
+        insertRow("svcA", "h1", "uat1116～uat1119");
+        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "uat1116～uat1119"));
+        assertEquals("OPTIMIZED", row("svcA", "h1", "uat1116～uat1119").get("optimize_status"));
+        assertNull(service.listHistory("svcA", "h1").get(0).get("reappeared_round"));
+    }
+
+    @Test
+    void reimportWithDifferentCaseKeepsTheOriginalAnchorComparable() {
+        insertRow("svcA", "h1", "bx1201");
+        service.mark("svcA", "h1", "1001", "张三", "加索引");
+        jdbc.update("UPDATE dii_slow_sql SET round='BX1201' WHERE round='bx1201'");
+        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "BX1201"));
+        insertRow("svcA", "h1", "bx1202");
+        assertEquals(1, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1202"));
+        assertEquals("bx1202", service.listHistory("svcA", "h1").get(0).get("reappeared_round"));
+    }
+
+    @Test
+    void overlappingImportsKeepLatestReappearanceAndOnlyCountTheFirstTransition() {
+        insertRow("svcA", "h1", "bx1220");
+        service.mark("svcA", "h1", "1001", "张三", "加索引");
+        var snapshot = optimizeDao.listAll();
+        insertRow("svcA", "h1", "bx1209");
+        insertRow("svcA", "h1", "bx1201");
+        assertEquals(1, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1209"));
+        var delayedDao = spy(optimizeDao);
+        doReturn(snapshot).when(delayedDao).listAll();
+        var delayed = new SlowSqlOptimizeService(delayedDao, slowSqlDao, whitelistDao);
+        assertEquals(0, delayed.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1201"));
+        assertEquals("bx1201", optimizeDao.findByKey("svcA", "h1").get("reappeared_round"));
+        assertEquals("bx1201", service.listHistory("svcA", "h1").get(0).get("reappeared_round"));
+        assertEquals(0, delayed.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1220"));
+        assertEquals("bx1201", row("svcA", "h1", "bx1220").get("reappeared_round"));
+    }
+
+    @Test
+    void laterImportsWithSmallerNamesAdvanceStatusAndHistoryOnce() {
+        insertRow("svcA", "h1", "bx1220");
+        service.mark("svcA", "h1", "1001", "张三", "加索引");
+        insertRow("svcA", "h1", "BX1210");
+        assertEquals(1, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "BX1210"));
+        insertRow("svcA", "h1", "bx1201");
+        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "bx1201"));
+        assertEquals(0, service.inheritAndDetectReappearOnImport(Set.of("svcA\nh1"), "BX1210"));
+        assertEquals("bx1201", optimizeDao.findByKey("svcA", "h1").get("reappeared_round"));
+        assertEquals("bx1201", row("svcA", "h1", "bx1220").get("reappeared_round"));
+        assertEquals("bx1201", service.listHistory("svcA", "h1").get(0).get("reappeared_round"));
     }
 
     @Test @DisplayName("已 REGRESSED 再更晚轮出现 → 不重复计数，reappeared 取最新")

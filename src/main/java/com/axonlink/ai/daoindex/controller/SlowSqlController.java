@@ -147,7 +147,7 @@ public class SlowSqlController {
         return R.ok(dao.listDistinctBizTypes());
     }
 
-    /** v2：全部轮次（升序）→ 页面轮次下拉（前端默认选最新=末位）。 */
+    /** 全部轮次按导入时间升序，页面默认选择末位。 */
     @GetMapping("/rounds")
     public R<List<String>> rounds() {
         return R.ok(dao.distinctRoundsSorted());
@@ -196,7 +196,7 @@ public class SlowSqlController {
             log.warn("[slow-sql-optimize] 解析优化人失败，回退登录名 {}: {}", empNo, e.getMessage());
         }
         try {
-            String r0 = optimizeService.mark(serviceName.trim(), abstractHash.trim(), empNo, realName, note);
+            String r0 = optimizeService.mark(serviceName.trim(), abstractHash.trim(), empNo, realName, note, body.get("round"));
             return R.ok(Map.of("status", "OPTIMIZED", "optimizedRound", r0 == null ? "" : r0));
         } catch (IllegalArgumentException e) {
             return R.fail(e.getMessage());
@@ -230,7 +230,7 @@ public class SlowSqlController {
             log.warn("[slow-sql-optimize] 解析撤销人失败，回退登录名 {}: {}", empNo, e.getMessage());
         }
         try {
-            optimizeService.revoke(serviceName.trim(), abstractHash.trim(), empNo, realName);
+            optimizeService.revoke(serviceName.trim(), abstractHash.trim(), empNo, realName, body.get("round"));
             return R.ok(Map.of("status", "NONE"));
         } catch (IllegalArgumentException e) {
             return R.fail(e.getMessage());

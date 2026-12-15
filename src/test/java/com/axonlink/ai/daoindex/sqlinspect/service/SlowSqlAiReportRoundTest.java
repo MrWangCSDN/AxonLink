@@ -151,6 +151,29 @@ class SlowSqlAiReportRoundTest {
     }
 
     @Test
+    void ordersRoundsByImportTimeThenIdAcrossDashboardAndReportPages() {
+        var time = LocalDateTime.of(2026, 12, 8, 10, 0);
+        String bx = "bx1201-bx1208";
+        String tied = "bx1125-bx1130";
+        String uat = "uat1116-uat1119";
+        observations.replaceRound(bx, List.of(row("svc", 7), row("other", 8)), time, "bx");
+        observations.replaceRound(tied, List.of(row("svc", 9)), time, "bx");
+        observations.replaceRound(uat, List.of(row("svc", 10)), time.minusDays(1), "uat");
+
+        assertEquals(List.of(uat, bx, tied), observations.distinctRoundsSorted());
+        assertEquals(List.of(bx, tied), observations.aggregateByRound(2).stream().map(r -> r.get("round")).toList());
+        assertEquals(List.of(tied, bx), items(reports.rounds(1, 2)).stream().map(r -> r.get("round")).toList());
+        assertEquals(List.of(uat), items(reports.rounds(2, 2)).stream().map(r -> r.get("round")).toList());
+
+        observations.replaceRound(uat, List.of(row("svc", 11)), time.plusDays(1), "uat");
+        assertEquals(List.of(bx, tied, uat), observations.distinctRoundsSorted());
+        assertEquals(uat, observations.aggregateByRound(1).get(0).get("round"));
+        var latest = items(reports.rounds(1, 1)).get(0);
+        assertEquals(uat, latest.get("round"));
+        assertEquals(2, number(latest, "sourceVersion"));
+    }
+
+    @Test
     void keepsOldSnapshotAndRejectsStaleSourceOrChangedRoundOwnership() {
         importRows("R1", row("svc", 2));
         long first = open("R1", 1, WEEK);

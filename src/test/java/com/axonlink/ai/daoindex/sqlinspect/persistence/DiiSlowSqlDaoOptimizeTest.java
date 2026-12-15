@@ -63,12 +63,15 @@ class DiiSlowSqlDaoOptimizeTest {
                 "VALUES (?,?,?,100,?)", svc, hash, round, count);
     }
 
-    @Test @DisplayName("maxRoundByServiceAndHash：取该键最新轮次；无行返回 null")
-    void maxRound() {
-        insertRow("svcA", "h1", "20260601-1", 100);
-        insertRow("svcA", "h1", "20260615-1", 200);
-        assertEquals("20260615-1", dao.maxRoundByServiceAndHash("svcA", "h1"));
-        assertNull(dao.maxRoundByServiceAndHash("nope", "hX"));
+    @Test @DisplayName("containsInRound：微服务、抽象SQL和指定轮次必须同时匹配")
+    void containsInRound() {
+        insertRow("svcA", "h1", "bx1201-bx1208", 100);
+        insertRow("svcA", "h1", "uat1116-uat1119", 200);
+        insertRow("svcB", "h1", "bx1209-bx1212", 300);
+        insertRow("svcA", "h2", "bx1209-bx1212", 400);
+        assertTrue(dao.containsInRound("svcA", "h1", "bx1201-bx1208"));
+        assertTrue(dao.containsInRound("svcA", "h1", "uat1116-uat1119"));
+        assertFalse(dao.containsInRound("svcA", "h1", "bx1209-bx1212"));
     }
 
     @Test @DisplayName("syncOptimizeByServiceAndHash：把 3 冗余列盖到该键所有轮次行")
