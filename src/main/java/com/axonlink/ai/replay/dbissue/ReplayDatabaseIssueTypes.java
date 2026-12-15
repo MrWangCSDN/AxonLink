@@ -6,7 +6,7 @@ import java.util.Set;
 /** The issue type catalog and status-specific choices for database replay issues. */
 public final class ReplayDatabaseIssueTypes {
     public static final List<String> ALL = List.of(
-            "迁移数据问题", "联机代码问题", "设计差异问题",
+            "迁移数据问题", "迁移规则问题", "联机代码问题", "设计差异问题",
             "前序交易问题", "基础参数问题", "批量执行问题", "非核心问题", "其他问题", "批量代码问题", "比对主键问题");
     public static final Set<String> NO_ACTION = Set.of("设计差异问题");
     public static final Set<String> ACTIONABLE = Set.copyOf(ALL);

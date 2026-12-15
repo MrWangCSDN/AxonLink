@@ -66,7 +66,7 @@ class ReplayDatabaseIssueTypeRulesTest {
 
     @Test
     void exposesTypesAndEnforcesStatusSpecificChoices() {
-        assertEquals(List.of("迁移数据问题", "联机代码问题", "设计差异问题",
+        assertEquals(List.of("迁移数据问题", "迁移规则问题", "联机代码问题", "设计差异问题",
                 "前序交易问题", "基础参数问题", "批量执行问题", "非核心问题", "其他问题", "批量代码问题", "比对主键问题"),
                 service.options(actor).get("issueTypes"));
         long id = ((Number) dao.findByIssueId("type-rule").get("id")).longValue();
@@ -147,7 +147,7 @@ class ReplayDatabaseIssueTypeRulesTest {
 
     static Stream<Arguments> newActionableTypes() {
         return Stream.of("打开", "延后修复", "修复待验证").flatMap(status -> Stream.of(
-                "迁移数据问题", "联机代码问题", "设计差异问题", "前序交易问题", "基础参数问题",
+                "迁移数据问题", "迁移规则问题", "联机代码问题", "设计差异问题", "前序交易问题", "基础参数问题",
                 "批量执行问题", "非核心问题", "其他问题", "批量代码问题", "比对主键问题")
                 .map(type -> Arguments.of(status, type)));
     }
@@ -177,7 +177,7 @@ class ReplayDatabaseIssueTypeRulesTest {
 
     @ParameterizedTest
     @EmptySource
-    @ValueSource(strings = {"迁移数据问题", "联机代码问题", "前序交易问题", "基础参数问题", "其他问题",
+    @ValueSource(strings = {"迁移数据问题", "迁移规则问题", "联机代码问题", "前序交易问题", "基础参数问题", "其他问题",
             "批量执行问题", "非核心问题", "批量代码问题", "比对主键问题", "规则性差异问题", "规则性差异", "规则差异"})
     void rejectsInvalidNoActionTypeWithOnlyDesignDifferenceAllowed(String type) {
         var before = dao.findByIssueId("type-rule");
