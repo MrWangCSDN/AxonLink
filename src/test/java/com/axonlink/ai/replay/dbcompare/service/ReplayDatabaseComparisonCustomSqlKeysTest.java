@@ -41,6 +41,13 @@ class ReplayDatabaseComparisonCustomSqlKeysTest {
     }
 
     @Test
+    void excludesOrdinaryIndexesFromBothResultOptionsAndKeySelection() {
+        var ordinary = key("amount_idx", "INDEX", "amount");
+        assertThat(ReplayDatabaseComparisonCustomSqlKeys.availableKeys(output("amount"), List.of(ordinary))).isEmpty();
+        assertThat(ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(List.of(ordinary), List.of("amount"))).isFalse();
+    }
+
+    @Test
     void hasNoCandidateWhenThereIsNoIndexOrNoCompleteResultKey() {
         assertThat(ReplayDatabaseComparisonCustomSqlKeys.availableKeys(output("id"), List.of())).isEmpty();
         assertThat(ReplayDatabaseComparisonCustomSqlKeys.availableKeys(output("amount"),

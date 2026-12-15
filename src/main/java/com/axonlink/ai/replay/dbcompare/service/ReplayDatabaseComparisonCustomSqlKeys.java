@@ -30,6 +30,12 @@ import java.util.Set;
 final class ReplayDatabaseComparisonCustomSqlKeys {
     private ReplayDatabaseComparisonCustomSqlKeys() { }
 
+    private static boolean eligibleIndex(ReplayBaseKeyOption key) {
+        return !key.columnNames().isEmpty()
+                && ("PRIMARY_KEY".equals(key.indexType()) || "UNIQUE_INDEX".equals(key.indexType()));
+    }
+
+    /** Match the final JDBC labels, including aliases of expressions and aggregates. */
     static List<ReplayBaseKeyOption> availableKeys(List<ReplayDbCompareSqlColumn> resultColumns,
             List<ReplayBaseKeyOption> sourceKeys) {
         Set<String> resultNames = new HashSet<>();
@@ -39,6 +45,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         }
         List<ReplayBaseKeyOption> available = new ArrayList<>();
         for (ReplayBaseKeyOption key : sourceKeys) {
+            if (!eligibleIndex(key)) continue;
             List<String> names = canonicalGroup(key.columnNames());
             if (!names.isEmpty() && resultNames.containsAll(names)) {
                 available.add(new ReplayBaseKeyOption(key.indexName(), key.indexType(), names));
@@ -47,13 +54,15 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         return List.copyOf(available);
     }
 
-    /** Maps result names onto the indexed columns of the first outer FROM occurrence. */
-    static Map<String, String> directColumns(ParsedSql parsed, Map<String, ReplayBaseMetadataSnapshot> metadata,
-                                             boolean registration) {
+    /** Validate new projections. Only old registrations need a physical mapping for renamed keys. */
+    static Projections inspect(ParsedSql parsed, Map<String, ReplayBaseMetadataSnapshot> metadata,
+                               boolean registration, boolean paired) {
         var query = parsed.query();
         var first = parsed.outerTables().get(0);
-        String qualifier = first.qualifier();
         var table = metadata.get(first.tableName());
+        if (!registration && !paired && !parsed.containsJoin()) {
+            return new Projections(Map.of(), table.keyOptions());
+        }
         boolean joined = parsed.outerTables().size() > 1;
         Set<String> firstColumns = new HashSet<>();
         table.columns().forEach(column -> firstColumns.add(column.columnName()));
@@ -64,7 +73,9 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         }
         if (registration) {
             validateProjection(parsed, first, firstColumns, visible, joined);
+            return new Projections(Map.of(), table.keyOptions());
         }
+        String qualifier = first.qualifier();
         Map<String, String> projected = new LinkedHashMap<>();
         for (var item : query.getSelectList()) {
             var expression = item.getExpr();
@@ -94,7 +105,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
             String name = canonicalName(label);
             if (name != null) projected.put(name, physical);
         }
-        return projected;
+        return new Projections(projected, table.keyOptions());
     }
 
     /**
@@ -226,39 +237,46 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
 
     record Projections(Map<String, String> physicalByResult, List<ReplayBaseKeyOption> indexes) {
         Projections {
-            indexes = indexes.stream().filter(key -> !key.columnNames().isEmpty() &&
-                    ("PRIMARY_KEY".equals(key.indexType()) || "UNIQUE_INDEX".equals(key.indexType())))
+            indexes = indexes.stream().filter(ReplayDatabaseComparisonCustomSqlKeys::eligibleIndex)
                     .sorted(Comparator.comparing(key -> !"PRIMARY_KEY".equals(key.indexType()))).toList();
         }
 
-        /** A key column needs both its own output name and a direct reference to that physical column. */
-        List<ReplayBaseKeyOption> originalKeys(List<ReplayDbCompareSqlColumn> columns, String table) {
+        List<ReplayBaseKeyOption> resolveKeys(List<ReplayDbCompareSqlColumn> columns, List<String> preferred,
+                                              String table) {
+            var options = resultKeys(columns);
+            if (!physicalByResult.isEmpty() && !matchesSourceKey(options, preferred)) {
+                var legacy = legacyKeys(columns, preferred);
+                if (matchesSourceKey(legacy, preferred)) return legacy;
+            }
+            if (options.isEmpty()) throw missingKey(columns, table);
+            return options;
+        }
+
+        private List<ReplayBaseKeyOption> resultKeys(List<ReplayDbCompareSqlColumn> columns) {
+            var seen = new HashSet<Set<String>>();
+            return availableKeys(columns, indexes).stream()
+                    .filter(key -> seen.add(Set.copyOf(key.columnNames()))).toList();
+        }
+
+        private IllegalArgumentException missingKey(List<ReplayDbCompareSqlColumn> columns, String table) {
             Set<String> labels = new HashSet<>();
             columns.forEach(column -> labels.add(column.columnName()));
             var seen = new HashSet<Set<String>>();
-            var options = new ArrayList<ReplayBaseKeyOption>();
             var hints = new ArrayList<String>();
             for (var index : indexes) {
                 List<String> group = canonicalGroup(index.columnNames());
                 if (group.isEmpty() || !seen.add(Set.copyOf(group))) continue;
-                var missing = index.columnNames().stream().filter(name ->
-                        !labels.contains(canonicalName(name)) || !name.equals(physicalByResult.get(canonicalName(name)))).toList();
-                if (missing.isEmpty()) {
-                    options.add(new ReplayBaseKeyOption(index.indexName(), index.indexType(), group));
-                } else if (hints.size() < 3) {
-                    String type = "PRIMARY_KEY".equals(index.indexType()) ? "主键" : "唯一索引 " + index.indexName() + " ";
-                    hints.add(type + "缺少 " + String.join("、", missing));
-                }
+                var missing = index.columnNames().stream().filter(name -> !labels.contains(canonicalName(name))).toList();
+                String type = "PRIMARY_KEY".equals(index.indexType()) ? "主键" : "唯一索引 " + index.indexName() + " ";
+                hints.add(type + "缺少 " + String.join("、", missing));
+                if (hints.size() == 3) break;
             }
-            if (options.isEmpty()) {
-                String hint = hints.isEmpty() ? "" : "。" + String.join("，", hints);
-                throw new IllegalArgumentException("查询字段未覆盖完整主键或唯一索引，请直接查询外层 FROM 首表 "
-                        + table + " 的一组完整键列并保留原名" + hint);
-            }
-            return List.copyOf(options);
+            String hint = hints.isEmpty() ? "" : "。" + String.join("，", hints);
+            return new IllegalArgumentException("查询字段未覆盖完整主键或唯一索引，请检查最终结果列名或 AS 别名是否覆盖外层 FROM 首表 "
+                    + table + " 的一组完整键列" + hint);
         }
 
-        List<ReplayBaseKeyOption> availableKeys(List<ReplayDbCompareSqlColumn> columns, List<String> preferred) {
+        private List<ReplayBaseKeyOption> legacyKeys(List<ReplayDbCompareSqlColumn> columns, List<String> preferred) {
             Map<String, String> labelByPhysical = new LinkedHashMap<>();
             for (var column : columns) {
                 String label = column.columnName();
@@ -272,8 +290,14 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                             key.columnNames().stream().map(labelByPhysical::get).toList())).toList();
         }
 
-        List<ReplayBaseKeyOption> pairedKeys(Projections other, List<ReplayDbCompareSqlColumn> common,
-                                             List<String> preferred) {
+        List<ReplayBaseKeyOption> storedPairKeys(Projections other, List<ReplayDbCompareSqlColumn> common,
+                                                 List<String> preferred, boolean sameTable) {
+            if (sameTable) {
+                var byLabel = resultKeys(common).stream()
+                        .filter(key -> matchesSourceKey(other.indexes, key.columnNames())).toList();
+                if (matchesSourceKey(byLabel, preferred)) return byLabel;
+            }
+            // Older pairs could project different physical keys under a shared alias.
             var labels = common.stream().map(ReplayDbCompareSqlColumn::columnName)
                     .filter(label -> physicalByResult.containsKey(label) && other.physicalByResult.containsKey(label))
                     .sorted(Comparator.comparing(label -> !preferred.contains(label))).toList();
@@ -340,7 +364,8 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
         List<String> selected = canonicalGroup(selectedResultKeys);
         if (selected.isEmpty()) return false;
         Set<String> selectedNames = new HashSet<>(selected);
-        return availableKeys.stream().map(key -> canonicalGroup(key.columnNames()))
+        return availableKeys.stream().filter(ReplayDatabaseComparisonCustomSqlKeys::eligibleIndex)
+                .map(key -> canonicalGroup(key.columnNames()))
                 .anyMatch(names -> !names.isEmpty() && selectedNames.equals(new HashSet<>(names)));
     }
 

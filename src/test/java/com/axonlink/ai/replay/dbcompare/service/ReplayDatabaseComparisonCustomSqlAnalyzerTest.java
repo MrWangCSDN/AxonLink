@@ -386,7 +386,7 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
-    void rejectsConstantResultKeyForGlobalAggregate() throws Exception {
+    void rejectsAGlobalAggregateWithoutAnyMatchingKeyName() throws Exception {
         columns("result_key", "total_amount");
         assertThatThrownBy(() -> analyzer.prepare(
                 "select 'ALL' as result_key, sum(amount) as total_amount from acct_master",
@@ -431,15 +431,49 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
-    void preservesResultNameBasedValidationOnlyForStoredAggregates() throws Exception {
+    void allowsAConstantWithThePrimaryKeyLabelForNewAndStoredGlobalAggregates() throws Exception {
         columns("tenant_id", "total");
         String sql = "select 'ALL' as tenant_id,sum(amount) as total from acct_master";
         var fields = List.of("tenant_id", "total");
         var keys = List.of("tenant_id");
-        assertThatThrownBy(() -> analyzer.prepare(sql, fields, keys, null)).hasMessageContaining("保留原名");
+        assertThat(analyzer.prepare(sql, fields, keys, null).comparisonKey().columnNames()).containsExactly("tenant_id");
         var prepared = analyzer.prepareStored(new ReplayDbCompareCustomSql(sql, "acct_master", List.of()),
                 fields, keys, null);
         assertThat(prepared.comparisonKey().columnNames()).containsExactly("tenant_id");
+    }
+
+    @Test
+    void aggregateAliasesCompleteTheFourColumnPrimaryKeyWithoutChangingTheGrouping() throws Exception {
+        var key = List.of("lglpern_cd", "loan_duebill_cd", "crn_perds", "crn_sb_perds");
+        var table = new ReplayBaseMetadataSnapshot(true, "klnb_instmt", null, List.of(
+                new ReplayBaseColumnOption("lglpern_cd", null, 1, true),
+                new ReplayBaseColumnOption("loan_duebill_cd", null, 2, true),
+                new ReplayBaseColumnOption("crn_perds", null, 3, true),
+                new ReplayBaseColumnOption("crn_sb_perds", null, 4, true),
+                new ReplayBaseColumnOption("inl_pnamt", null, 5, false),
+                new ReplayBaseColumnOption("crn_stcd", null, 6, false)),
+                List.of(new ReplayBaseKeyOption("instmt_pk", "PRIMARY_KEY", key)));
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), anyCollection(), eq(5)))
+                .thenReturn(Map.of("klnb_instmt", table));
+        String sql = """
+                SELECT lglpern_cd, loan_duebill_cd, MAX(crn_perds) AS crn_perds,
+                       MAX(crn_sb_perds) AS "CRN_SB_PERDS", SUM(inl_pnamt) AS inl_pnamt
+                FROM klnb_instmt ki
+                WHERE crn_stcd <> '5' AND EXISTS (SELECT 1 FROM klnb_instmt kit
+                    WHERE kit.crn_sb_perds='1001' AND kit.loan_duebill_cd=ki.loan_duebill_cd
+                      AND kit.crn_perds=ki.crn_perds)
+                GROUP BY loan_duebill_cd, lglpern_cd
+                """;
+        columns("lglpern_cd", "loan_duebill_cd", "crn_perds", "CRN_SB_PERDS", "inl_pnamt");
+        var fields = List.of("lglpern_cd", "loan_duebill_cd", "crn_perds", "crn_sb_perds", "inl_pnamt");
+        var prepared = analyzer.prepare(sql, fields, key, null);
+        assertThat(prepared.analysis().keyOptions()).extracting("indexName").containsExactly("instmt_pk");
+        assertThat(prepared.comparisonKey().columnNames()).isEqualTo(key);
+        assertThat(analyzer.prepareStored(prepared.definition(), fields, key, null).comparisonKey().columnNames())
+                .isEqualTo(key);
+        columns("lglpern_cd", "loan_duebill_cd", "crn_perds", "last_subperiod", "inl_pnamt");
+        assertThatThrownBy(() -> analyzer.analyze(sql.replace("CRN_SB_PERDS", "last_subperiod")))
+                .hasMessageContaining("主键缺少 crn_sb_perds").hasMessageNotContaining("缺少 crn_perds");
     }
 
     @Test
@@ -600,12 +634,12 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"a.amount", "a.tenant_id + 1", "'ALL'", "cast(a.tenant_id as int)"})
-    void anOriginalKeyNameCannotDisguiseAnotherColumnOrAnExpression(String projection) throws Exception {
+    void acceptsAValidExpressionOrOtherMainColumnWithThePrimaryKeyLabel(String projection) throws Exception {
         columns("tenant_id", "amount");
         String sql = "select " + projection + " as tenant_id,a.amount from acct_master a";
-        assertThatThrownBy(() -> analyzer.analyze(sql)).hasMessageContaining("保留原名").hasMessageContaining("tenant_id");
-        assertThatThrownBy(() -> analyzer.prepare(sql, List.of("tenant_id"), List.of("tenant_id"), null))
-                .hasMessageContaining("主键或唯一索引");
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("tenant_id");
+        assertThat(analyzer.prepare(sql, List.of("tenant_id"), List.of("tenant_id"), null)
+                .comparisonKey().columnNames()).containsExactly("tenant_id");
     }
 
     @Test
@@ -678,7 +712,7 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
-    void resultLabelsMayAgreeWithoutHavingAnyCommonOriginalKey() throws Exception {
+    void bothSidesCanUseDifferentExpressionsToCoverThePrimaryAndUniqueKeys() throws Exception {
         var options = List.of(new ReplayBaseKeyOption("tenant_pk", "PRIMARY_KEY", List.of("tenant_id")),
                 new ReplayBaseKeyOption("item_uk", "UNIQUE_INDEX", List.of("item_id")));
         var table = new ReplayBaseMetadataSnapshot(true, "acct_master", null, List.of(
@@ -688,9 +722,15 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
         when(metadataService.inspectTables(eq(connection), eq("base_schema"), anyCollection(), eq(5)))
                 .thenReturn(Map.of("acct_master", table));
         columns("tenant_id", "item_id");
-        assertThatThrownBy(() -> analyzer.analyzePair("select tenant_id,amount as item_id from acct_master",
-                "select amount as tenant_id,item_id from acct_master"))
-                .hasMessageContaining("同一组完整主键或唯一索引");
+        String source = "select tenant_id,amount as item_id from acct_master";
+        String target = "select coalesce(tenant_id,0) as tenant_id,item_id from acct_master";
+        assertThat(analyzer.analyzePair(source, target).keyOptions()).isEqualTo(options);
+        var fields = List.of("tenant_id", "item_id");
+        for (var key : List.of(List.of("tenant_id"), List.of("item_id"))) {
+            var prepared = analyzer.prepare(source, target, fields, key, null);
+            assertThat(analyzer.prepareStored(prepared.definition(), fields, key, null)
+                    .comparisonKey().columnNames()).isEqualTo(key);
+        }
     }
 
     @Test
@@ -727,11 +767,12 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
-    void rejectsFakeOrIncompleteDualResultKeysAndLabelsTheFailingSide() throws Exception {
+    void rejectsIncompleteDualResultKeysAndLabelsTheFailingSide() throws Exception {
         columns("tenant_id", "item_id", "amount");
         String source = "select tenant_id, item_id, amount from acct_master";
+        mockTargetQuery("acct_master t", List.of("other_id", "item_id", "amount"), "numeric");
         assertThatThrownBy(() -> analyzer.prepare(source,
-                "select amount as tenant_id, item_id, amount from acct_master",
+                "select t.tenant_id as other_id, t.item_id, t.amount from acct_master t",
                 List.of("tenant_id"), List.of("tenant_id"), null))
                 .hasMessageContaining("目标").hasMessageContaining("主键");
         assertThatThrownBy(() -> analyzer.prepare(source,
@@ -829,11 +870,27 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
     }
 
     @Test
-    void groupedCalculationCannotImpersonateAKeyAndDoesNotAuthorizeOtherTables() throws Exception {
+    void anInvalidStoredSelectionDoesNotReportAMissingKeyThatIsAlreadyReturned() throws Exception {
         joinedMetadata("amount", "integer");
         columns("tenant_id", "amount");
-        assertThatThrownBy(() -> analyzer.analyze("select a.tenant_id + g.delta as tenant_id,a.amount " + GROUPED_JOIN))
-                .hasMessageContaining("主键缺少 tenant_id");
+        String sql = "select a.tenant_id + g.delta as tenant_id,a.amount " + GROUPED_JOIN;
+        var stored = new ReplayDbCompareCustomSql(sql, "acct_master", snapshot("tenant_id", "amount"));
+        assertThatThrownBy(() -> analyzer.prepareStored(stored, List.of("tenant_id", "amount"), List.of("amount"), null))
+                .hasMessageContaining("结果比对键").hasMessageNotContaining("主键缺少");
+    }
+
+    @Test
+    void groupedCalculationCanCoverAKeyWithoutAuthorizingOtherTables() throws Exception {
+        joinedMetadata("amount", "integer");
+        columns("tenant_id", "amount");
+        String sql = "select a.tenant_id + g.delta as tenant_id,a.amount " + GROUPED_JOIN;
+        var fields = List.of("tenant_id", "amount");
+        var keys = List.of("tenant_id");
+        var saved = analyzer.prepare(sql, fields, keys, null).definition();
+        assertThat(analyzer.prepareStored(saved, fields, keys, null).comparisonKey().columnNames()).isEqualTo(keys);
+        var paired = analyzer.prepare(sql, "select tenant_id,amount from acct_master", fields, keys, null);
+        assertThat(analyzer.prepareStored(paired.definition(), fields, keys, null).comparisonKey().columnNames())
+                .isEqualTo(keys);
         assertThatThrownBy(() -> analyzer.analyze("select a.tenant_id, a.amount + g.delta + x.tenant_id as amount "
                 + GROUPED_JOIN + "join extra x on x.tenant_id=a.tenant_id")).hasMessageContaining("首表");
     }
@@ -875,12 +932,12 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"exists", "not exists"})
-    void requiresDirectOuterKeyProjectionWhenOnlyTheExistencePredicateJoinsTables(String predicate) throws Exception {
+    void usesOuterKeyLabelsWhenOnlyTheExistencePredicateJoinsTables(String predicate) throws Exception {
         String tail = " from acct_master a where " + predicate
                 + " (select 1 from details d join extra e on e.item_id=d.item_id where d.account_id=a.tenant_id)";
         columns("tenant_id");
-        assertThatThrownBy(() -> analyzer.analyze("select a.amount as tenant_id" + tail))
-                .hasMessageContaining("首表").hasMessageContaining("acct_master");
+        assertThat(analyzer.analyze("select a.amount as tenant_id" + tail).candidateKeyColumns())
+                .containsExactly("tenant_id");
         columns("result_id");
         assertThatThrownBy(() -> analyzer.prepare("select a.tenant_id as result_id" + tail, List.of("result_id"),
                 List.of("result_id"), null)).hasMessageContaining("主键缺少 tenant_id");
@@ -911,7 +968,9 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
         assertThat(analyzer.prepare(sql, sql, List.of("tenant_id", "parent_value"), List.of("tenant_id"), null)
                 .comparisonKey().columnNames()).containsExactly("tenant_id");
         assertThatThrownBy(() -> analyzer.analyze(sql.replace("a.amount", "p.amount"))).hasMessageContaining("首表");
-        for (String other : List.of("p.tenant_id", "p.item_id", "a.amount + 1")) {
+        assertThat(analyzer.analyzePair(sql, sql.replace("a.tenant_id", "a.amount + 1 as tenant_id"))
+                .keyOptions()).extracting("columnNames").containsExactly(List.of("tenant_id"));
+        for (String other : List.of("p.tenant_id", "p.item_id")) {
             String wrong = "select " + other + " as tenant_id, a.amount as parent_value "
                     + "from acct_master a join acct_master p on p.item_id=a.item_id";
             assertThatThrownBy(() -> analyzer.analyze(wrong)).hasMessageContaining("首表");
@@ -924,7 +983,9 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
         joinedMetadata("detail_id", "integer");
         columns("tenant_id");
         String from = " from acct_master a join details d on a.tenant_id=d.account_id";
-        for (String projection : List.of("d.detail_id as tenant_id", "detail_id as tenant_id", "a.amount as tenant_id")) {
+        assertThat(analyzer.analyze("select a.amount as tenant_id" + from).candidateKeyColumns())
+                .containsExactly("tenant_id");
+        for (String projection : List.of("d.detail_id as tenant_id", "detail_id as tenant_id")) {
             String sql = "select " + projection + from;
             assertThatThrownBy(() -> analyzer.prepare(sql, List.of("tenant_id"), List.of("tenant_id"), null))
                     .hasMessageContaining("首表");

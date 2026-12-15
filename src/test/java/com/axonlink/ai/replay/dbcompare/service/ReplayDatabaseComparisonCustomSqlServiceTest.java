@@ -233,7 +233,7 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
         var row = service.createCustomSql(request("历史登记", SQL, null, "source_table", 1), operator());
         var valid = service.updatePartitioning(row.id(), row.version(), 2, operator());
         assertEquals(2, valid.partitionNum());
-        doThrow(new IllegalArgumentException("业务键必须保留原名")).when(analyzer).prepare(
+        doThrow(new IllegalArgumentException("结果字段未覆盖完整主键或唯一索引")).when(analyzer).prepare(
                 eq(SQL), eq(List.of("id", "total_amt")), eq(List.of("id")), isNull());
 
         assertEquals(ReplayDbCompareMetadataStatus.VALID, service.detail(row.id()).metadataValidation().status());
@@ -241,7 +241,7 @@ class ReplayDatabaseComparisonCustomSqlServiceTest {
         var failure = assertThrows(ReplayDatabaseComparisonGenerationException.class,
                 () -> service.updatePartitioning(row.id(), valid.version(), 3, operator()));
         assertEquals("CUSTOM_SQL_INVALID", failure.errorCode());
-        assertTrue(failure.getMessage().contains("保留原名"));
+        assertTrue(failure.getMessage().contains("未覆盖完整主键"));
         assertEquals(valid.version(), dao.findByIdIncludingDeleted(row.id()).version());
         assertEquals(2, dao.searchAuditEvents(ReplayDbCompareAuditQuery.empty(0, 50)).total());
     }

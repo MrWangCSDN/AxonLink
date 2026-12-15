@@ -147,27 +147,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 throw new IllegalArgumentException("来源表缺少有效主键或唯一索引：" + parsed.sourceTableName());
             }
             boolean registration = validation == Validation.REGISTRATION;
-            var projections = registration || paired || parsed.containsJoin()
-                    ? new ReplayDatabaseComparisonCustomSqlKeys.Projections(
-                            ReplayDatabaseComparisonCustomSqlKeys.directColumns(parsed, outerMetadata, registration),
-                            source.keyOptions()) : null;
+            var projections = ReplayDatabaseComparisonCustomSqlKeys.inspect(parsed, outerMetadata, registration, paired);
             if (registration) explain(connection, parsed.sql());
             List<ReplayDbCompareSqlColumn> columns = resultColumns(connection, parsed.sql());
-            List<ReplayBaseKeyOption> availableKeys;
-            if (registration) {
-                availableKeys = projections.originalKeys(columns, source.tableName());
-            } else if (projections == null) {
-                availableKeys = ReplayDatabaseComparisonCustomSqlKeys.availableKeys(columns, source.keyOptions());
-            } else {
-                availableKeys = projections.availableKeys(columns, preferredKeys);
-            }
-            if (availableKeys.isEmpty()) {
-                if (parsed.containsJoin()) {
-                    throw new IllegalArgumentException("结果字段未直接包含外层 FROM 首表 " + source.tableName()
-                            + " 的完整主键或唯一索引，请用首表名或别名明确选择整组键列后重新解析");
-                }
-                throw new IllegalArgumentException("SQL 结果字段未包含来源表任何一组完整主键或唯一索引，请修改 SQL 后重新解析");
-            }
+            var availableKeys = projections.resolveKeys(columns, preferredKeys, source.tableName());
             var analysis = new ReplayDbCompareSqlAnalysis(parsed.sql(), schema, parsed.sourceTableName(), comment,
                     columns, availableKeys.get(0).columnNames(), availableKeys);
             return new Inspection(analysis, projections);
@@ -192,8 +175,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             throw new IllegalArgumentException("源 SQL 和目标 SQL 主表不一致。源端主表 " + sourceQuery.sourceTableName()
                     + "，目标端主表 " + targetQuery.sourceTableName() + "。请检查两侧外层 FROM 首表");
         }
-        var sourceSide = forSide("源库", () -> inspect(sourceQuery, validation, true, List.of()));
-        var targetSide = forSide("目标库", () -> inspect(targetQuery, validation, true, List.of()));
+        var sourceSide = forSide("源库", () -> inspect(sourceQuery, validation, true, preferredKeys));
+        var targetSide = forSide("目标库", () -> inspect(targetQuery, validation, true, preferredKeys));
         var source = sourceSide.analysis();
         var target = targetSide.analysis();
         var targetColumns = columnsByName(target);
@@ -209,7 +192,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             var keys = source.keyOptions().stream().filter(option ->
                     ReplayDatabaseComparisonCustomSqlKeys.matchesSourceKey(target.keyOptions(), option.columnNames())).toList();
             if (keys.isEmpty()) {
-                throw new IllegalArgumentException("两侧必须直接查询同一组完整主键或唯一索引并保留原名");
+                throw new IllegalArgumentException("两侧最终结果列名或 AS 别名必须覆盖同一组完整主键或唯一索引");
             }
             return new AnalyzedQueries(source, target, source.resultColumns(), keys);
         }
@@ -218,10 +201,11 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             var other = targetColumns.get(column.columnName());
             return other != null && compatibleTypes(column, other);
         }).toList();
-        var eligible = sourceSide.projections().pairedKeys(targetSide.projections(), common, preferredKeys);
+        var eligible = sourceSide.projections().storedPairKeys(targetSide.projections(), common, preferredKeys,
+                source.sourceTableName().equals(target.sourceTableName()));
         if (eligible.isEmpty()) {
             throw new IllegalArgumentException("两侧 SQL 没有同名且类型兼容的一组完整主键或唯一索引结果字段，"
-                    + "请检查两侧索引列的直接投影及别名。源库候选：" + source.candidateKeyColumns()
+                    + "请检查两侧结果列名或 AS 别名。源库候选：" + source.candidateKeyColumns()
                     + "，目标库候选：" + target.candidateKeyColumns());
         }
         return new AnalyzedQueries(source, target, common, eligible);
