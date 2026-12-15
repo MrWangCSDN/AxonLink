@@ -36,13 +36,25 @@ class ReplayOneSideErrorCodeIgnoreServiceTest {
     }
 
     @Test
-    void createsCommaSeparatedCodesWithCategoryAndOwnershipUniqueness() {
+    void permitsTheSameCodeAcrossCategoriesOwnersAndServices() {
         assertEquals(3, service.create(new ReplayOneSideErrorCodeIgnoreCreateRequest(
                 "S1&sop", "QUERY", "528", "E001,E002, E003", "原因"), OPERATOR).size());
         assertEquals(1, service.create(new ReplayOneSideErrorCodeIgnoreCreateRequest(
                 "S1&sop", "ACCOUNTING", "528", "E001", "原因"), OPERATOR).size());
+        assertEquals(1, service.create(new ReplayOneSideErrorCodeIgnoreCreateRequest(
+                "S1&sop", "QUERY", "ccbs", "E001", "原因"), OPERATOR).size());
+        assertEquals(2, service.create(new ReplayOneSideErrorCodeIgnoreCreateRequest(
+                "S9&sop", "QUERY", "528", "E001,E004", "原因"), OPERATOR).size());
+    }
+
+    @Test
+    void rejectsTheEntireBatchWhenACodeAlreadyExistsForTheSameCategoryOwnerAndService() {
+        service.create(new ReplayOneSideErrorCodeIgnoreCreateRequest(
+                "S1&sop", "QUERY", "528", "E001", "原因"), OPERATOR);
         assertThrows(ReplayConfigConflictException.class, () -> service.create(
-                new ReplayOneSideErrorCodeIgnoreCreateRequest("S9&sop", "QUERY", "528", "E001,E004", "原因"), OPERATOR));
+                new ReplayOneSideErrorCodeIgnoreCreateRequest("S1&sop", "QUERY", "528", "E004,E001", "原因"), OPERATOR));
+        assertEquals(List.of("E001"), jdbc.queryForList(
+                "SELECT error_code FROM dii_replay_one_side_error_code_ignore", String.class));
     }
 
     @Test
