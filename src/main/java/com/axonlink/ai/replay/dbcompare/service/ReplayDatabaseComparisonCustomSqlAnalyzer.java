@@ -70,6 +70,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import static com.axonlink.ai.replay.dbcompare.service.ReplayDatabaseComparisonCustomSqlKeys.sqlIdentifier;
 
@@ -146,16 +147,25 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 String tableComment = sourceTableComment(connection, schema, table);
                 if (table.equals(parsed.sourceTableName())) comment = tableComment;
             }
-            // A derived table exposes only its SELECT list. Its base relation was checked above like an EXISTS table.
-            var outerNames = parsed.outerTables().stream().filter(table -> !table.grouped())
-                    .map(TableBinding::tableName).distinct().toList();
-            var outerMetadata = metadataService.inspectTables(connection, schema, outerNames, METADATA_TIMEOUT_SECONDS);
-            ReplayBaseMetadataSnapshot source = outerMetadata.get(parsed.sourceTableName());
+            var outerNames = parsed.outerTables().stream().filter(table -> !table.grouped()).map(TableBinding::tableName);
+            var names = Stream.concat(outerNames, parsed.lookupColumns().stream().map(LookupColumn::tableName))
+                    .distinct().toList();
+            var metadata = metadataService.inspectTables(connection, schema, names, METADATA_TIMEOUT_SECONDS);
+            // PostgreSQL can bind a missing unqualified column to an outer row, even when EXPLAIN succeeds.
+            for (var lookup : parsed.lookupColumns()) {
+                var table = metadata.get(lookup.tableName());
+                if (table == null || !table.tableExists()
+                        || table.columns().stream().noneMatch(c -> c.columnName().equals(lookup.columnName()))) {
+                    throw new IllegalArgumentException("日期子查询的表 " + lookup.tableName()
+                            + " 中不存在字段 " + lookup.columnName() + "，请核对取值字段");
+                }
+            }
+            ReplayBaseMetadataSnapshot source = metadata.get(parsed.sourceTableName());
             if (source == null || !source.tableExists() || source.keyOptions().isEmpty()) {
                 throw new IllegalArgumentException("来源表缺少有效主键或唯一索引：" + parsed.sourceTableName());
             }
             boolean registration = validation == Validation.REGISTRATION;
-            var projections = ReplayDatabaseComparisonCustomSqlKeys.inspect(parsed, outerMetadata, registration, paired);
+            var projections = ReplayDatabaseComparisonCustomSqlKeys.inspect(parsed, metadata, registration, paired);
             if (registration) explain(connection, parsed.sql());
             List<ReplayDbCompareSqlColumn> columns = resultColumns(connection, parsed.sql());
             var availableKeys = projections.resolveKeys(columns, preferredKeys, source.tableName());
@@ -398,8 +408,9 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         validateClauses(select, query, true);
         Set<SQLSelect> allowedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<String> filterTables = new LinkedHashSet<>();
+        Set<LookupColumn> lookupColumns = new LinkedHashSet<>();
         forEachWhereLeaf(query.getWhere(), leaf -> {
-            if (leaf instanceof SQLExistsExpr exists) collectWhereExists(exists, allowedSubqueries, filterTables);
+            if (leaf instanceof SQLExistsExpr exists) collectWhereExists(exists, allowedSubqueries, filterTables, lookupColumns);
         });
         boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
@@ -407,6 +418,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         Set<String> referencedTables = new LinkedHashSet<>();
         outerTables.forEach(table -> referencedTables.add(table.tableName()));
         referencedTables.addAll(filterTables);
+        lookupColumns.forEach(column -> referencedTables.add(column.tableName()));
         statement.accept(new PGASTVisitorAdapter() {
             @Override
             public void preVisit(SQLObject object) {
@@ -446,7 +458,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         statement.setAfterSemi(false);
         String normalized = containsJoin ? joinedSqlText(sql, false) : SQLUtils.toSQLString(statement, DbType.postgresql).trim();
         requireSqlSize(normalized);
-        return new ParsedSql(normalized, outerTables, query, referencedTables, select, containsJoin);
+        return new ParsedSql(normalized, outerTables, query, referencedTables, lookupColumns, select, containsJoin);
     }
 
     // Druid can drop parentheses from "a CROSS JOIN (b RIGHT JOIN c ...)" and change the result rows.
@@ -594,7 +606,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
     }
 
-    private static void collectWhereExists(SQLExistsExpr exists, Set<SQLSelect> allowed, Set<String> tables) {
+    private static void collectWhereExists(SQLExistsExpr exists, Set<SQLSelect> allowed, Set<String> tables,
+                                           Set<LookupColumn> lookupColumns) {
         SQLSelect nested = exists.getSubQuery();
         if (nested == null || nested.getWithSubQuery() != null
                 || !(nested.getQuery() instanceof SQLSelectQueryBlock query)) {
@@ -628,11 +641,11 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         });
         tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
         allowed.add(nested);
-        forEachWhereLeaf(query.getWhere(), leaf -> collectDateLookup(leaf, allowed, tables));
+        forEachWhereLeaf(query.getWhere(), leaf -> collectDateLookup(leaf, allowed, lookupColumns));
     }
 
     /** A scalar comparison preserves SQL's zero-row NULL and multiple-row error semantics. */
-    private static void collectDateLookup(SQLExpr leaf, Set<SQLSelect> allowed, Set<String> tables) {
+    private static void collectDateLookup(SQLExpr leaf, Set<SQLSelect> allowed, Set<LookupColumn> lookupColumns) {
         if (!(leaf instanceof SQLBinaryOpExpr comparison) || !SCALAR_COMPARISONS.contains(comparison.getOperator())) return;
         boolean scalarOnLeft = comparison.getLeft() instanceof SQLQueryExpr;
         SQLExpr value = scalarOnLeft ? comparison.getLeft() : comparison.getRight();
@@ -656,8 +669,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 && date.getRight() instanceof SQLIntervalExpr interval && interval.getValue() instanceof SQLCharExpr) {
             result = date.getLeft();
         }
-        physicalColumn(result, base.qualifier(), "日期子查询只可返回本表字段或该字段加减 INTERVAL 常量");
-        tables.add(base.tableName());
+        String name = physicalColumn(result, base.qualifier(), "日期子查询只可返回本表字段或该字段加减 INTERVAL 常量");
+        lookupColumns.add(new LookupColumn(base.tableName(), name));
         // Authorize this exact SELECT only. The whole-tree visitor still validates its WHERE and any nested nodes.
         allowed.add(select);
     }
@@ -809,8 +822,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         boolean grouped() { return !aggregates.isEmpty(); }
     }
 
+    record LookupColumn(String tableName, String columnName) {}
+
     record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
-                     SQLSelect select, boolean containsJoin) {
+                     Set<LookupColumn> lookupColumns, SQLSelect select, boolean containsJoin) {
         String sourceTableName() {
             return outerTables.get(0).tableName();
         }
@@ -818,6 +833,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         ParsedSql {
             outerTables = List.copyOf(outerTables);
             referencedTableNames = Collections.unmodifiableSet(new LinkedHashSet<>(referencedTableNames));
+            lookupColumns = Collections.unmodifiableSet(new LinkedHashSet<>(lookupColumns));
         }
     }
 

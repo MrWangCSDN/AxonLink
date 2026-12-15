@@ -157,8 +157,11 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                         new ReplayBaseColumnOption("lglpern_cd", null, 2, true),
                         new ReplayBaseColumnOption("acd_nastat_cd", null, 3, false)),
                 List.of(new ReplayBaseKeyOption("loan_pk", "PRIMARY_KEY", key)));
-        when(metadataService.inspectTables(connection, "base_schema", List.of("klna_loan_acct"), 5))
-                .thenReturn(Map.of(source.tableName(), source));
+        var calendar = new ReplayBaseMetadataSnapshot(true, "kapp_txn_sys_dt", null,
+                List.of(new ReplayBaseColumnOption("txn_dt", null, 1, false)));
+        var tables = List.of("klna_loan_acct", "kapp_txn_sys_dt");
+        when(metadataService.inspectTables(connection, "base_schema", tables, 5))
+                .thenReturn(Map.of(source.tableName(), source, calendar.tableName(), calendar));
         var prepared = analyzer.prepare(DUE_DATES, fields, key, null);
         assertThat(prepared.analysis().sourceTableName()).isEqualTo("klna_loan_acct");
         assertThat(prepared.fields()).extracting("columnName").containsExactlyElementsOf(fields);
@@ -166,11 +169,31 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
         assertThat(prepared.analysis().sql()).contains("INTERVAL '90 days'", "INTERVAL '91 days'");
         verify(tableStatement).setString(2, "klna_loan_acct");
         verify(tableStatement).setString(2, "kapp_txn_sys_dt");
-        verify(metadataService).inspectTables(connection, "base_schema", List.of("klna_loan_acct"), 5);
+        verify(metadataService).inspectTables(connection, "base_schema", tables, 5);
         var stored = analyzer.prepareStored(prepared.definition(), fields, key, null);
         assertThat(stored.definition()).isEqualTo(prepared.definition());
         var pair = analyzer.prepare(DUE_DATES, DUE_DATES.replace("91 days", "92 days"), fields, key, null);
         assertThat(pair.targetAnalysis().sql()).contains("INTERVAL '92 days'").doesNotContain("91 days");
+    }
+
+    @Test
+    void rejectsUnqualifiedLookupColumnThatWouldOtherwiseBindToAnOuterRow() throws Exception {
+        columns("tenant_id");
+        var source = new ReplayBaseMetadataSnapshot(true, "acct_master", null,
+                List.of(new ReplayBaseColumnOption("tenant_id", null, 1, true)));
+        var calendar = new ReplayBaseMetadataSnapshot(true, "calendar", null,
+                List.of(new ReplayBaseColumnOption("business_date", null, 1, false)));
+        when(metadataService.inspectTables(eq(connection), eq("base_schema"), anyCollection(), eq(5)))
+                .thenReturn(Map.of("acct_master", source, "calendar", calendar));
+        String query = """
+                select a.tenant_id from acct_master a where not exists (
+                    select 1 from details d where d.tenant_id=a.tenant_id
+                      and d.expdt=(select business_date - interval '90 days' from calendar)
+                      and d.expdt=(select expdt - interval '91 days' from calendar)
+                )""";
+        assertThatThrownBy(() -> analyzer.analyze(query))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("calendar").hasMessageContaining("expdt");
+        verifyNoInteractions(queryStatement);
     }
 
     @Test
