@@ -136,6 +136,104 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             + MAIN_TABLE + " kci where ";
     private static final String EXISTS_INNER = "(select 1 from " + AUX_TABLE
             + " kga where kga.gntltr_id=kci.gntltr_id and kga.gntltr_bsn_stcd<>'S')";
+    private static final String DUE_DATES = """
+            SELECT loan_duebill_cd, lglpern_cd, acd_nastat_cd FROM klna_loan_acct klb
+            WHERE klb.corp_loan_duebill_stcd <> '5'
+              AND NOT EXISTS (SELECT 1 FROM klna_loan_acct kla
+                WHERE kla.loan_duebill_cd = klb.loan_duebill_cd
+                  AND kla.loan_expdt =(select txn_dt- interval '90 days' from kapp_txn_sys_dt ktsd))
+              AND NOT EXISTS (SELECT 1 FROM klna_loan_acct kla
+                WHERE kla.loan_duebill_cd = klb.loan_duebill_cd
+                  AND kla.loan_expdt =(select txn_dt- interval '91 days' from kapp_txn_sys_dt ktsd))
+            """;
+
+    @Test
+    void checksBothDateLookupsOnceAndKeepsTheLoanTableKeyOnSaveAndRevalidation() throws Exception {
+        var key = List.of("lglpern_cd", "loan_duebill_cd");
+        var fields = List.of("loan_duebill_cd", "lglpern_cd", "acd_nastat_cd");
+        columns(fields.toArray(String[]::new));
+        var source = new ReplayBaseMetadataSnapshot(true, "klna_loan_acct", null,
+                List.of(new ReplayBaseColumnOption("loan_duebill_cd", null, 1, true),
+                        new ReplayBaseColumnOption("lglpern_cd", null, 2, true),
+                        new ReplayBaseColumnOption("acd_nastat_cd", null, 3, false)),
+                List.of(new ReplayBaseKeyOption("loan_pk", "PRIMARY_KEY", key)));
+        when(metadataService.inspectTables(connection, "base_schema", List.of("klna_loan_acct"), 5))
+                .thenReturn(Map.of(source.tableName(), source));
+        var prepared = analyzer.prepare(DUE_DATES, fields, key, null);
+        assertThat(prepared.analysis().sourceTableName()).isEqualTo("klna_loan_acct");
+        assertThat(prepared.fields()).extracting("columnName").containsExactlyElementsOf(fields);
+        assertThat(prepared.comparisonKey().columnNames()).isEqualTo(key);
+        assertThat(prepared.analysis().sql()).contains("INTERVAL '90 days'", "INTERVAL '91 days'");
+        verify(tableStatement).setString(2, "klna_loan_acct");
+        verify(tableStatement).setString(2, "kapp_txn_sys_dt");
+        verify(metadataService).inspectTables(connection, "base_schema", List.of("klna_loan_acct"), 5);
+        var stored = analyzer.prepareStored(prepared.definition(), fields, key, null);
+        assertThat(stored.definition()).isEqualTo(prepared.definition());
+        var pair = analyzer.prepare(DUE_DATES, DUE_DATES.replace("91 days", "92 days"), fields, key, null);
+        assertThat(pair.targetAnalysis().sql()).contains("INTERVAL '92 days'").doesNotContain("91 days");
+    }
+
+    @Test
+    void acceptsFilteredDateLookupOnBooleanLeavesOfJoinedExistsWithoutExposingTheCalendar() {
+        String sql = EXISTS_OUTER + """
+                EXISTS (SELECT 1 FROM payments p JOIN branches b ON b.id=p.branch_id
+                         WHERE p.item_id=kci.item_id AND NOT (p.expdt < (SELECT d.txn_dt + INTERVAL '1 day'
+                              FROM calendar d WHERE d.tenant_id = p.tenant_id)
+                              OR (SELECT txn_dt FROM calendar WHERE active=1) = p.expdt))""";
+        var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql);
+        assertThat(parsed.referencedTableNames()).containsExactly(MAIN_TABLE, "payments", "branches", "calendar");
+        assertThat(parsed.outerTables()).extracting("tableName").containsExactly(MAIN_TABLE);
+        assertThat(parsed.sql()).contains("d.tenant_id = p.tenant_id", "INTERVAL '1 day'");
+    }
+
+    @Test
+    void missingCalendarFailsBeforePlanningTheLoanQuery() throws Exception {
+        var table = trackCatalogLookup();
+        when(tableRows.next()).thenAnswer(call -> !"kapp_txn_sys_dt".equals(table.get()));
+        assertThatThrownBy(() -> analyzer.analyze(DUE_DATES)).hasMessageContaining("kapp_txn_sys_dt");
+        verifyNoInteractions(metadataService, queryStatement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "select * from calendar", "select c.* from calendar c", "select d,t from calendar",
+            "select aux.expdt from calendar c", "select d + 1 from calendar", "select d - interval '1 day' from calendar for share",
+            "select d from other.calendar", "select d from calendar join holidays on true",
+            "select d from (select d from calendar) x", "select d from calendar union select d from other",
+            "with x as (select d from calendar) select d from x", "select distinct d from calendar",
+            "select max(d) from calendar", "select d from calendar group by d", "select d from calendar order by d",
+            "select d from calendar limit 1", "select d from calendar offset 1", "select d from calendar for update",
+            "select d into copied from calendar", "select d from calendar where id=?",
+            "select d from calendar where unsupported_fn(d)=1", "select current_date from calendar",
+            "select d from calendar where id=(select id from other)",
+            "select d from calendar where exists (select 1 from other)", "select d from calendar where id in (select id from other)"
+    })
+    void rejectsUnsupportedScalarLookupsBeforeOpeningBaseConnection(String lookup) {
+        assertThatThrownBy(() -> analyzer.analyze(EXISTS_OUTER + "exists (select 1 from aux where expdt=(" + lookup + "))"))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "id=(select d from calendar)",
+            "exists (select 1 from aux a join tags t on a.expdt=(select d from calendar))",
+            "exists (select 1 from aux where expdt in (select d from calendar))",
+            "exists (select 1 from aux where expdt=coalesce((select d from calendar),expdt))",
+            "exists (select 1 from aux where expdt=(select d from calendar)) and id=(select d from calendar)"
+    })
+    void rejectsCalendarLookupsInOtherPositionsEvenWhenIdentical(String predicate) {
+        assertThatThrownBy(() -> analyzer.analyze(EXISTS_OUTER + predicate)).isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
+    }
+
+    @Test
+    void distinguishesParallelExistsFromUnsupportedNestedExists() {
+        var sql = EXISTS_OUTER + "exists (select 1 from aux where not exists (select 1 from calendar))";
+        assertThatThrownBy(() -> analyzer.analyze(sql))
+                .hasMessageContaining("多个并列").hasMessageContaining("嵌套 EXISTS");
+        verifyNoInteractions(registry);
+    }
 
     private AtomicReference<String> trackCatalogLookup() throws SQLException {
         var boundTable = new AtomicReference<String>();

@@ -14,12 +14,15 @@ import com.alibaba.druid.sql.ast.expr.SQLCastExpr;
 import com.alibaba.druid.sql.ast.expr.SQLBinaryOpExpr;
 import com.alibaba.druid.sql.ast.expr.SQLBinaryOpExprGroup;
 import com.alibaba.druid.sql.ast.expr.SQLBinaryOperator;
+import com.alibaba.druid.sql.ast.expr.SQLCharExpr;
 import com.alibaba.druid.sql.ast.expr.SQLExistsExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIntegerExpr;
+import com.alibaba.druid.sql.ast.expr.SQLIntervalExpr;
 import com.alibaba.druid.sql.ast.expr.SQLMethodInvokeExpr;
 import com.alibaba.druid.sql.ast.expr.SQLNotExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
+import com.alibaba.druid.sql.ast.expr.SQLQueryExpr;
 import com.alibaba.druid.sql.ast.expr.SQLVariantRefExpr;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
@@ -64,6 +67,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -81,6 +85,10 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             JoinType.CROSS_JOIN, JoinType.COMMA, JoinType.NATURAL_JOIN, JoinType.NATURAL_INNER_JOIN,
             JoinType.NATURAL_LEFT_JOIN, JoinType.NATURAL_RIGHT_JOIN);
     private static final Set<JoinType> GROUPED_JOINS = Set.of(JoinType.JOIN, JoinType.INNER_JOIN, JoinType.LEFT_OUTER_JOIN);
+    private static final Set<SQLBinaryOperator> SCALAR_COMPARISONS = Set.of(
+            SQLBinaryOperator.Equality, SQLBinaryOperator.NotEqual, SQLBinaryOperator.LessThanOrGreater,
+            SQLBinaryOperator.LessThan, SQLBinaryOperator.LessThanOrEqual,
+            SQLBinaryOperator.GreaterThan, SQLBinaryOperator.GreaterThanOrEqual);
     private static final Set<String> AGGREGATES = Set.of("SUM", "COUNT", "AVG", "MIN", "MAX");
     private static final Set<String> FUNCTIONS = Set.of(
             "COALESCE", "NULLIF", "NVL", "CAST", "ROUND", "ABS",
@@ -390,7 +398,9 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         validateClauses(select, query, true);
         Set<SQLSelect> allowedSubqueries = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<String> filterTables = new LinkedHashSet<>();
-        collectWhereExists(query.getWhere(), allowedSubqueries, filterTables);
+        forEachWhereLeaf(query.getWhere(), leaf -> {
+            if (leaf instanceof SQLExistsExpr exists) collectWhereExists(exists, allowedSubqueries, filterTables);
+        });
         boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
         List<TableBinding> outerTables = tableBindings(query, containsJoin, allowedSubqueries);
@@ -401,7 +411,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             @Override
             public void preVisit(SQLObject object) {
                 if (object instanceof SQLSelect nested && nested != select && !allowedSubqueries.contains(nested)) {
-                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 中的单层 EXISTS/NOT EXISTS 或 JOIN 右侧的单层分组汇总");
+                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 的 EXISTS/NOT EXISTS、其内部 WHERE 比较中的单值日期查询，或 JOIN 右侧的单层分组汇总");
                 }
                 if (object instanceof SQLVariantRefExpr) {
                     throw new IllegalArgumentException("SQL 不支持参数占位符");
@@ -557,57 +567,99 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     private static String groupColumn(SQLExpr expression, String qualifier) {
+        return physicalColumn(expression, qualifier, "JOIN 子查询只可返回分组字段和带别名的汇总列");
+    }
+
+    private static String physicalColumn(SQLExpr expression, String qualifier, String error) {
         if (expression instanceof SQLIdentifierExpr id) return sqlIdentifier(id.getName());
         if (expression instanceof SQLPropertyExpr property && property.getOwner() instanceof SQLIdentifierExpr owner
                 && qualifier.equals(sqlIdentifier(owner.getName()))
                 && !"*".equals(property.getName())) {
             return sqlIdentifier(property.getName());
         }
-        throw new IllegalArgumentException("JOIN 子查询只可返回分组字段和带别名的汇总列");
+        throw new IllegalArgumentException(error);
     }
 
-    /** Only boolean WHERE leaves grant permission for EXISTS, never structurally equal subqueries elsewhere. */
-    private static void collectWhereExists(SQLExpr expression, Set<SQLSelect> allowed, Set<String> tables) {
-        if (expression instanceof SQLExistsExpr exists) {
-            SQLSelect nested = exists.getSubQuery();
-            if (nested == null || nested.getWithSubQuery() != null
-                    || !(nested.getQuery() instanceof SQLSelectQueryBlock query)) {
-                throw new IllegalArgumentException("EXISTS 内层仅支持基础表 SELECT 关联查询");
-            }
-            validateClauses(nested, query, false);
-            if (query.getDistionOption() != 0 || query.getGroupBy() != null
-                    || query.getOrderBy() != null || nested.getOrderBy() != null
-                    || query.getSelectList().size() != 1) {
-                throw new IllegalArgumentException("EXISTS 内层仅支持 SELECT 1 或 SELECT *，不支持分组、排序或 DISTINCT");
-            }
-            SQLSelectItem projection = query.getSelectItem(0);
-            boolean constantOne = projection.getExpr() instanceof SQLIntegerExpr integer
-                    && "1".equals(integer.getNumber().toString());
-            boolean bareStar = projection.getExpr() instanceof SQLAllColumnExpr star
-                    && star.getOwner() == null
-                    && (star.getExcept() == null || star.getExcept().isEmpty())
-                    && (star.getReplace() == null || star.getReplace().isEmpty());
-            if (projection.getAlias() != null || !(constantOne || bareStar)) {
-                throw new IllegalArgumentException("EXISTS 内层仅支持无别名的 SELECT 1 或 SELECT *");
-            }
-            nested.accept(new PGASTVisitorAdapter() {
-                @Override public void preVisit(SQLObject object) {
-                    if (object instanceof SQLAggregateExpr) {
-                        throw new IllegalArgumentException("EXISTS 内层暂不支持聚合函数");
-                    }
-                }
-            });
-            tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
-            allowed.add(nested);
-            // Do not grant permissions inside this subquery: deeper SELECT nodes fail the whole-tree validation.
-        } else if (expression instanceof SQLBinaryOpExpr binary && booleanConnector(binary.getOperator())) {
-            collectWhereExists(binary.getLeft(), allowed, tables);
-            collectWhereExists(binary.getRight(), allowed, tables);
+    /** Follow boolean connectors only. Never grant permission to a SELECT buried in another expression. */
+    private static void forEachWhereLeaf(SQLExpr expression, Consumer<SQLExpr> visit) {
+        if (expression instanceof SQLBinaryOpExpr binary && booleanConnector(binary.getOperator())) {
+            forEachWhereLeaf(binary.getLeft(), visit);
+            forEachWhereLeaf(binary.getRight(), visit);
         } else if (expression instanceof SQLBinaryOpExprGroup group && booleanConnector(group.getOperator())) {
-            for (SQLExpr item : group.getItems()) collectWhereExists(item, allowed, tables);
+            for (SQLExpr item : group.getItems()) forEachWhereLeaf(item, visit);
         } else if (expression instanceof SQLNotExpr not) {
-            collectWhereExists(not.getExpr(), allowed, tables);
+            forEachWhereLeaf(not.getExpr(), visit);
+        } else if (expression != null) {
+            visit.accept(expression);
         }
+    }
+
+    private static void collectWhereExists(SQLExistsExpr exists, Set<SQLSelect> allowed, Set<String> tables) {
+        SQLSelect nested = exists.getSubQuery();
+        if (nested == null || nested.getWithSubQuery() != null
+                || !(nested.getQuery() instanceof SQLSelectQueryBlock query)) {
+            throw new IllegalArgumentException("EXISTS 内层仅支持基础表 SELECT 关联查询");
+        }
+        validateClauses(nested, query, false);
+        if (query.getDistionOption() != 0 || query.getGroupBy() != null
+                || query.getOrderBy() != null || nested.getOrderBy() != null
+                || query.getSelectList().size() != 1) {
+            throw new IllegalArgumentException("EXISTS 内层仅支持 SELECT 1 或 SELECT *，不支持分组、排序或 DISTINCT");
+        }
+        SQLSelectItem projection = query.getSelectItem(0);
+        boolean constantOne = projection.getExpr() instanceof SQLIntegerExpr integer
+                && "1".equals(integer.getNumber().toString());
+        boolean bareStar = projection.getExpr() instanceof SQLAllColumnExpr star
+                && star.getOwner() == null
+                && (star.getExcept() == null || star.getExcept().isEmpty())
+                && (star.getReplace() == null || star.getReplace().isEmpty());
+        if (projection.getAlias() != null || !(constantOne || bareStar)) {
+            throw new IllegalArgumentException("EXISTS 内层仅支持无别名的 SELECT 1 或 SELECT *");
+        }
+        nested.accept(new PGASTVisitorAdapter() {
+            @Override public void preVisit(SQLObject object) {
+                if (object instanceof SQLExistsExpr) {
+                    throw new IllegalArgumentException("外层 WHERE 支持多个并列的 EXISTS/NOT EXISTS，不支持在 EXISTS 内再嵌套 EXISTS/NOT EXISTS");
+                }
+                if (object instanceof SQLAggregateExpr) {
+                    throw new IllegalArgumentException("EXISTS 内层暂不支持聚合函数");
+                }
+            }
+        });
+        tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
+        allowed.add(nested);
+        forEachWhereLeaf(query.getWhere(), leaf -> collectDateLookup(leaf, allowed, tables));
+    }
+
+    /** A scalar comparison preserves SQL's zero-row NULL and multiple-row error semantics. */
+    private static void collectDateLookup(SQLExpr leaf, Set<SQLSelect> allowed, Set<String> tables) {
+        if (!(leaf instanceof SQLBinaryOpExpr comparison) || !SCALAR_COMPARISONS.contains(comparison.getOperator())) return;
+        boolean scalarOnLeft = comparison.getLeft() instanceof SQLQueryExpr;
+        SQLExpr value = scalarOnLeft ? comparison.getLeft() : comparison.getRight();
+        SQLExpr column = scalarOnLeft ? comparison.getRight() : comparison.getLeft();
+        if (!(value instanceof SQLQueryExpr scalar)
+                || !(column instanceof SQLIdentifierExpr || column instanceof SQLPropertyExpr)) return;
+
+        SQLSelect select = scalar.getSubQuery();
+        if (select == null || select.getWithSubQuery() != null
+                || !(select.getQuery() instanceof SQLSelectQueryBlock query)
+                || !(query.getFrom() instanceof SQLExprTableSource) || query.getSelectList().size() != 1
+                || query.getDistionOption() != 0 || query.getGroupBy() != null
+                || query.getOrderBy() != null || select.getOrderBy() != null) {
+            throw new IllegalArgumentException("EXISTS 内的日期子查询仅支持单表单列，可用 WHERE 限定至多一行");
+        }
+        validateClauses(select, query, false);
+        var base = physicalTable(query.getFrom(), true);
+        SQLExpr result = query.getSelectItem(0).getExpr();
+        if (result instanceof SQLBinaryOpExpr date
+                && (date.getOperator() == SQLBinaryOperator.Add || date.getOperator() == SQLBinaryOperator.Subtract)
+                && date.getRight() instanceof SQLIntervalExpr interval && interval.getValue() instanceof SQLCharExpr) {
+            result = date.getLeft();
+        }
+        physicalColumn(result, base.qualifier(), "日期子查询只可返回本表字段或该字段加减 INTERVAL 常量");
+        tables.add(base.tableName());
+        // Authorize this exact SELECT only. The whole-tree visitor still validates its WHERE and any nested nodes.
+        allowed.add(select);
     }
 
     private static boolean booleanConnector(SQLBinaryOperator operator) {

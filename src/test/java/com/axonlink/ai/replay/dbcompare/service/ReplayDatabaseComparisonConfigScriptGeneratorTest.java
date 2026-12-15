@@ -243,6 +243,31 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
     }
 
     @Test
+    void exportsScalarDateFiltersInBothSqlWrappersWithoutAddingCalendarFields() {
+        String query = """
+                select a.id, a.amount from acct a where not exists (
+                    select 1 from acct d where d.id=a.id
+                      and d.expdt=(select txn_dt - interval '90 days' from calendar)
+                )""";
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "id", "BIGINT", 1),
+                new ReplayDbCompareSqlColumn("amount", "amount", "INTEGER", 2));
+        var snapshot = table("acct", "账户", "存款组", field("id", "编号", false, 1),
+                field("amount", "余额", false, 2))
+                .withCustomSql(new ReplayDbCompareCustomSql(query, "acct", columns,
+                        query.replace("90 days", "91 days"), "acct", columns))
+                .withComparisonKey(new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id")));
+        var artifact = generator.generateNew("dates", List.of(snapshot));
+        String output = sql(artifact);
+        assertEquals(1, artifact.tableCount());
+        assertEquals(2, artifact.fieldCount());
+        assertTrue(output.contains("INTERVAL ''90 days''"));
+        assertTrue(output.contains("INTERVAL ''91 days''"));
+        assertTrue(output.contains(") result_q) orig"));
+        assertTrue(output.contains(") result_q) dest"));
+        assertFalse(output.contains("result_q.\"txn_dt\""));
+    }
+
+    @Test
     void correlatedExistsGeneratesExecutableTwoSidedQueriesAndDistinctNew17Configurations() throws Exception {
         String source = "kgnb_chrg_item";
         var snapshots = List.of(

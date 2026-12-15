@@ -35,6 +35,8 @@ import com.axonlink.ai.replay.dto.ReplayIssueOperator;
 import com.axonlink.ai.user.persistence.SysUserDao;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
@@ -557,14 +559,19 @@ class ReplayDatabaseComparisonServiceTest {
         assertEquals(8, bdEntry(dao.findByIdIncludingDeleted(row.id()), row.configurationName()).partitionNum());
     }
 
-    @Test void bdBackfillStoresBothEditedQuerySidesInNativeCustomRegistration() {
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void bdBackfillStoresBothEditedQuerySidesInNativeCustomRegistration(boolean dateLookup) {
         var creator = new ReplayIssueOperator("creator", "创建人");
         var row = service.create(save("acct_master", "存款组", "101", List.of("acct_no"), null), creator);
         var baseline = bdEntry(row, row.configurationName());
         var custom = mock(ReplayDatabaseComparisonCustomSqlAnalyzer.class);
         service.setCustomSqlAnalyzer(custom);
-        var source = "select acct_no from acct_master where acct_no > 0";
-        var target = "select acct_no from acct_master where acct_no > 5";
+        var source = dateLookup
+                ? "select acct_no from acct_master a where not exists (select 1 from due_dates d "
+                    + "where d.acct_no=a.acct_no and d.expdt=(select txn_dt - interval '90 days' from calendar))"
+                : "select acct_no from acct_master where acct_no > 0";
+        var target = dateLookup ? source.replace("90 days", "91 days") : "select acct_no from acct_master where acct_no > 5";
         var sourceSql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(source).sql();
         var targetSql = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(target).sql();
         var columns = List.of(new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlColumn("acct_no", "acct_no", "int", 1));
