@@ -560,6 +560,24 @@ class ReplayDatabaseComparisonServiceTest {
         assertEquals(8, bdEntry(dao.findByIdIncludingDeleted(row.id()), row.configurationName()).partitionNum());
     }
 
+    @Test
+    void bdBackfillIdentifiesTheInvalidSideAndDoesNotCommitEarlierChanges() {
+        var actor = new ReplayIssueOperator("creator", "创建人");
+        var first = service.create(save("a_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var second = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var baseline = bdEntry(second, second.configurationName());
+        String outerFilter = "(select result_q.acct_no from (select acct_no from b_test) result_q where acct_no > 0) dest";
+        var unsafe = new BdTssBackfillScript.Entry("b_test", "b_test", second.configurationName(),
+                1, 100, 64, baseline.origSql(), outerFilter, baseline.fields());
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> service.backfillBd(List.of(bdEntry(first, "新名称"), unsafe), actor));
+        assertTrue(error.getMessage().contains("b_test") && error.getMessage().contains("目标库 SQL"));
+        assertTrue(error.getMessage().contains("result_q") && error.getMessage().contains("外层"));
+        assertEquals(first.version(), dao.findByIdIncludingDeleted(first.id()).version());
+        assertEquals(second.version(), dao.findByIdIncludingDeleted(second.id()).version());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event WHERE reason='bd回补'", Integer.class));
+    }
+
     static java.util.stream.Stream<Arguments> bdCustomRegistrationQueries() {
         String dates = "select acct_no from acct_master a where not exists (select 1 from due_dates d "
                 + "where d.acct_no=a.acct_no and d.expdt=(select txn_dt - interval '90 days' from calendar))";
@@ -567,14 +585,15 @@ class ReplayDatabaseComparisonServiceTest {
                 + "where c.acct_no=a.acct_no and c.acct_no in (select b.acct_no from txn b, calendar d "
                 + "where b.txn_dt=d.biz_dt group by b.acct_no having count(*)=1))";
         return java.util.stream.Stream.of(
-                Arguments.of("select acct_no from acct_master where acct_no > 0", "select acct_no from acct_master where acct_no > 5"),
-                Arguments.of(dates, dates.replace("90 days", "91 days")),
-                Arguments.of(grouped, grouped.replace("count(*)=1", "count(1)>=2")));
+                Arguments.of("select acct_no from acct_master where acct_no > 0", "select acct_no from acct_master where acct_no > 5", false),
+                Arguments.of("select acct_no from acct_master where deal_ind = '1'", "select acct_no from acct_master where deal_ind = '2'", true),
+                Arguments.of(dates, dates.replace("90 days", "91 days"), false),
+                Arguments.of(grouped, grouped.replace("count(*)=1", "count(1)>=2"), false));
     }
 
     @ParameterizedTest
     @MethodSource("bdCustomRegistrationQueries")
-    void bdBackfillStoresBothEditedQuerySidesInNativeCustomRegistration(String source, String target) {
+    void bdBackfillStoresBothEditedQuerySidesInNativeCustomRegistration(String source, String target, boolean wrapped) {
         var creator = new ReplayIssueOperator("creator", "创建人");
         var row = service.create(save("acct_master", "存款组", "101", List.of("acct_no"), null), creator);
         var baseline = bdEntry(row, row.configurationName());
@@ -588,8 +607,9 @@ class ReplayDatabaseComparisonServiceTest {
                 new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(sourceSql, "base_schema", "acct_master", null, columns, key),
                 new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis(targetSql, "base_schema", "acct_master", null, columns, key),
                 row.fields(), new com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", key)));
+        String shell = wrapped ? "(select result_q.\"acct_no\" as \"acct_no\" from (\n%s\n) result_q)" : "(%s)";
         var changed = new BdTssBackfillScript.Entry(baseline.sourceTableName(), baseline.comparisonCode(), baseline.configurationName(),
-                1, 100, 64, "(" + source + ") orig", "(" + target + ") dest", baseline.fields());
+                1, 100, 64, shell.formatted(source) + " orig", shell.formatted(target) + " dest", baseline.fields());
         assertEquals(1, service.backfillBd(List.of(changed), creator).updated());
         var updated = dao.findByIdIncludingDeleted(row.id());
         assertEquals("acct_master", updated.customSql().targetTableName());

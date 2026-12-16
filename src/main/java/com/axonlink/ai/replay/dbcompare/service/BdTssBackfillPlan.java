@@ -1,6 +1,7 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
 import com.alibaba.druid.DbType;
+import com.alibaba.druid.sql.parser.Lexer;
 import com.alibaba.druid.sql.parser.SQLParserUtils;
 import com.alibaba.druid.sql.parser.Token;
 import com.axonlink.ai.replay.dbcompare.dto.BdTssProjection;
@@ -13,7 +14,9 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareCustomSql;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareField;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareRegistration;
+import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareSqlAnalysis;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -126,14 +129,16 @@ final class BdTssBackfillPlan {
 
         var nativeProjection = ReplayDatabaseComparisonConfigScriptGenerator.nativeTssProjection(current, whereSql);
         var definition = current.customSql();
-        var source = query(desired.origSql(), previous.origSql(), nativeProjection.origSql(),
+        var source = sideQuery("源库", desired.origSql(), previous.origSql(), nativeProjection.origSql(),
                 definition == null ? null : definition.sql(), current.compareLimit());
-        var target = query(desired.destSql(), previous.destSql(), nativeProjection.destSql(),
+        var target = sideQuery("目标库", desired.destSql(), previous.destSql(), nativeProjection.destSql(),
                 definition == null ? null : definition.targetSql() == null ? definition.sql() : definition.targetSql(), current.compareLimit());
         if (!Objects.equals(source.limit(), target.limit()))
             throw new IllegalArgumentException("两侧查询的外层生成条数限制不一致，请在 BD 使用明确的两侧 SELECT 条件");
         var prepared = analyzer.prepare(source.sql(), source.sql().equals(target.sql()) ? null : target.sql(),
                 names, keys, source.limit());
+        source.verifyProjection("源库", names, keys, prepared.analysis());
+        target.verifyProjection("目标库", names, keys, prepared.targetAnalysis() == null ? prepared.analysis() : prepared.targetAnalysis());
         if (!current.schemaName().equals(prepared.analysis().schemaName())
                 || !current.sourceTableName().equals(prepared.analysis().sourceTableName()))
             throw new IllegalArgumentException("源查询的主表与登记的来源表不一致");
@@ -153,9 +158,37 @@ final class BdTssBackfillPlan {
 
     private static final Pattern TABLE = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]*");
     private static final Pattern SUBQUERY = Pattern.compile("(?is)^\\(\\s*(select\\b.*)\\)\\s*(?:(?:as\\s+)?[A-Za-z_][A-Za-z0-9_$]*)?$");
-    record Query(String sql, Long limit) {}
 
-    /** Strip only the generator's known projection shell or the single BD FROM-item alias. */
+    record Query(String sql, Long limit, Map<String, String> labels, List<String> ordering) {
+        Query(String sql, Long limit) {
+            this(sql, limit, Map.of(), List.of());
+        }
+
+        void verifyProjection(String side, List<String> names, List<String> keys, ReplayDbCompareSqlAnalysis analysis) {
+            if (labels.isEmpty()) return;
+            if (!labels.keySet().equals(new HashSet<>(names))) {
+                throw new IllegalArgumentException(side + " SQL：result_q 输出字段与回补字段清单不一致");
+            }
+            if (!ordering.isEmpty() && !ordering.equals(keys)) {
+                throw new IllegalArgumentException(side + " SQL：result_q 限量排序须与比对键及其顺序一致");
+            }
+            for (var column : analysis.resultColumns()) {
+                String label = labels.get(column.columnName());
+                if (label != null && !label.equals(column.columnLabel())) {
+                    throw new IllegalArgumentException(side + " SQL：result_q 引用的字段与内层结果列大小写不一致：" + column.columnName());
+                }
+            }
+        }
+    }
+
+    private static Query sideQuery(String side, String incoming, String previous, String generated, String original, Long limit) {
+        try {
+            return query(incoming, previous, generated, original, limit);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(side + " SQL：" + e.getMessage(), e);
+        }
+    }
+
     static Query query(String incoming, String previous, String generated, String original, Long limit) {
         if (original != null && incoming.equals(previous) && previous.equals(generated)) return new Query(original, limit);
         // A terminator inside the SELECT may parse as a standalone query but is invalid in a BD FROM item.
@@ -164,24 +197,82 @@ final class BdTssBackfillPlan {
             if (lexer.token() == Token.SEMI || lexer.token() == Token.ERROR)
                 throw new IllegalArgumentException("BD 查询片段包含无效的语句分隔符或 SQL 标记");
         }
-        if (original != null) {
-            String body = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(original).sql();
-            String marker = "\n" + body + "\n) result_q";
-            int markerStart = generated.indexOf(marker);
-            if (markerStart >= 0) {
-                String prefix = generated.substring(0, markerStart + 1);
-                String suffix = generated.substring(markerStart + 1 + body.length());
-                if (incoming.startsWith(prefix) && incoming.endsWith(suffix) && incoming.length() > prefix.length() + suffix.length()) {
-                    String sql = incoming.substring(prefix.length(), incoming.length() - suffix.length());
-                    return new Query(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql).sql(), limit);
-                }
-            }
-        }
         String value = incoming.strip();
         if (TABLE.matcher(value).matches()) return new Query("SELECT * FROM " + value, null);
         var match = SUBQUERY.matcher(value);
         if (!match.matches()) throw new IllegalArgumentException("BD 查询须为表名或带可选别名的单条 SELECT 子查询");
-        return new Query(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(match.group(1)).sql(), null);
+        String select = match.group(1);
+        Query projection = generatedProjection(select);
+        if (projection != null) return projection;
+        return new Query(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(select).sql(), null);
+    }
+
+    // The file can come from a different registration revision. Only unwrap Axon's column forwarding
+    // and optional keyed limit. Keep the inner SQL text intact, including JOIN parentheses and literals.
+    private static Query generatedProjection(String select) {
+        Lexer lexer = SQLParserUtils.createLexer(select, DbType.postgresql);
+        lexer.nextToken();
+        if (!lexer.nextIf(Token.SELECT)) return null;
+        Map<String, String> labels = new LinkedHashMap<>();
+        do {
+            if (!lexer.nextIfIdentifier("result_q") || !lexer.nextIf(Token.DOT)) return null;
+            String label = columnToken(lexer);
+            if (label == null) return null;
+            String name = lexer.nextIf(Token.AS) ? columnToken(lexer) : label;
+            if (!normalize(label).equals(name) || labels.put(name, label) != null) return null;
+        } while (lexer.nextIf(Token.COMMA));
+        if (!lexer.nextIf(Token.FROM) || lexer.token() != Token.LPAREN) return null;
+        int start = lexer.pos();
+        int depth = 1;
+        while (depth > 0) {
+            lexer.nextToken();
+            if (lexer.token() == Token.EOF || lexer.token() == Token.ERROR) return null;
+            if (lexer.token() == Token.LPAREN) depth++;
+            if (lexer.token() == Token.RPAREN) depth--;
+        }
+        int end = lexer.pos() - 1;
+        lexer.nextToken();
+        lexer.nextIf(Token.AS);
+        if (!lexer.nextIfIdentifier("result_q")) return null;
+        List<String> ordering = new ArrayList<>();
+        Long limit = null;
+        if (lexer.nextIf(Token.ORDER)) {
+            if (!lexer.nextIf(Token.BY)) throw unsupportedOuterQuery();
+            do {
+                String name = columnToken(lexer);
+                if (name == null) throw unsupportedOuterQuery();
+                ordering.add(name);
+            } while (lexer.nextIf(Token.COMMA));
+            if (!lexer.nextIf(Token.LIMIT) || lexer.token() != Token.LITERAL_INT) throw unsupportedOuterQuery();
+            var count = new BigInteger(lexer.numberString());
+            if (count.signum() <= 0 || count.compareTo(BigInteger.valueOf(ReplayDatabaseComparisonScopeCompiler.MAX_COMPARE_LIMIT)) > 0) {
+                throw new IllegalArgumentException("result_q 外层 LIMIT 必须在 1 到 "
+                        + ReplayDatabaseComparisonScopeCompiler.MAX_COMPARE_LIMIT + " 之间");
+            }
+            limit = count.longValue();
+            lexer.nextToken();
+        }
+        if (lexer.token() != Token.EOF) throw unsupportedOuterQuery();
+        String inner = select.substring(start, end);
+        return new Query(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(inner).sql(), limit, labels, ordering);
+    }
+
+    private static IllegalArgumentException unsupportedOuterQuery() {
+        return new IllegalArgumentException("result_q 外层仅支持同名字段投影及按比对键排序的 LIMIT，请核对额外的筛选、关联或排序条件");
+    }
+
+    private static String columnToken(Lexer lexer) {
+        String name;
+        if (lexer.token() == Token.IDENTIFIER) {
+            name = normalize(lexer.stringVal());
+        } else if (lexer.token() == Token.LITERAL_ALIAS && lexer.stringVal().startsWith("\"")) {
+            String quoted = lexer.stringVal();
+            name = quoted.substring(1, quoted.length() - 1);
+        } else {
+            return null;
+        }
+        lexer.nextToken();
+        return TABLE.matcher(name).matches() ? name : null;
     }
 
     private static List<String> names(BdTssProjection projection) {

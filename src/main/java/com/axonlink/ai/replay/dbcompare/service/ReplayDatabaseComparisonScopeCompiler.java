@@ -24,7 +24,7 @@ import java.util.Map;
 @Service
 public class ReplayDatabaseComparisonScopeCompiler {
 
-    private static final long MAX_COMPARE_LIMIT = 10_000_000L;
+    static final long MAX_COMPARE_LIMIT = 10_000_000L;
     private static final EnumSet<ReplayDbCompareConditionOperator> TEXT_OPERATORS = EnumSet.of(
             ReplayDbCompareConditionOperator.EQ, ReplayDbCompareConditionOperator.NE,
             ReplayDbCompareConditionOperator.LIKE, ReplayDbCompareConditionOperator.IN,
