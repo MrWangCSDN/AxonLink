@@ -445,13 +445,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     if (groupedIn && "TO_TIMESTAMP".equals(name)) {
                         throw new IllegalArgumentException("分组 IN 筛选暂不支持 TO_TIMESTAMP");
                     }
-                    if (function.getOwner() != null || !(FUNCTIONS.contains(name) || AGGREGATES.contains(name))) {
-                        throw new IllegalArgumentException("SQL 包含未支持的函数");
+                    if ("ROW_NUMBER".equals(name)) {
+                        validateRowNumber(function, query, outerTables.get(0).qualifier());
+                    } else if (function.getOwner() != null || !(FUNCTIONS.contains(name) || AGGREGATES.contains(name))) {
+                        String hint = name.length() <= 100 && IDENTIFIER.matcher(name.toLowerCase(Locale.ROOT)).matches()
+                                ? "：" + name : "";
+                        throw new IllegalArgumentException("SQL 包含未支持的函数" + hint);
+                    } else if (function instanceof SQLAggregateExpr aggregate
+                            && (aggregate.getOver() != null || aggregate.getOverRef() != null)) {
+                        throw new IllegalArgumentException("暂不支持窗口函数：" + name);
                     }
-                }
-                if (object instanceof SQLAggregateExpr aggregate
-                        && (aggregate.getOver() != null || aggregate.getOverRef() != null)) {
-                    throw new IllegalArgumentException("暂不支持窗口函数");
                 }
                 if (object instanceof SQLCurrentTimeExpr
                         || object instanceof SQLIdentifierExpr identifier
@@ -595,6 +598,35 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
 
     private static String groupColumn(SQLExpr expression, String qualifier) {
         return physicalColumn(expression, qualifier, "JOIN 子查询只可返回分组字段和带别名的汇总列");
+    }
+
+    // A BD sequence is an output expression. Its window refers to input columns, even when
+    // a different SELECT item reuses one of their names as an alias.
+    private static void validateRowNumber(SQLMethodInvokeExpr function, SQLSelectQueryBlock query, String qualifier) {
+        if (!(function instanceof SQLAggregateExpr row) || row.getOwner() != null
+                || !(row.getParent() instanceof SQLSelectItem item) || item.getParent() != query
+                || item.getExpr() != row || item.getAlias() == null || !row.getArguments().isEmpty()
+                || row.getOption() != null || row.getFilter() != null || row.getKeep() != null
+                || row.getOrderBy() != null || row.getLimit() != null || row.isWithinGroup()
+                || row.isIgnoreNulls() || row.isRespectNulls() || row.getOverRef() != null) {
+            throw new IllegalArgumentException("ROW_NUMBER() 仅支持在主查询 SELECT 中直接输出并指定结果别名");
+        }
+        var window = row.getOver();
+        if (window == null || window.getPartitionBy().isEmpty() || window.getOrderBy() == null
+                || window.getOrderBy().getItems().isEmpty() || window.getOrderBy().isSiblings()
+                || window.getWindowingType() != null || window.isExcludeCurrentRow() || window.getOf() != null
+                || window.getClusterBy() != null || window.getDistributeBy() != null || window.getSortBy() != null) {
+            throw new IllegalArgumentException("ROW_NUMBER() 仅支持 OVER (PARTITION BY 主表字段 ORDER BY 主表字段)");
+        }
+        for (var column : window.getPartitionBy()) {
+            physicalColumn(column, qualifier, "ROW_NUMBER 的 PARTITION BY 只能引用主表字段");
+        }
+        for (var order : window.getOrderBy().getItems()) {
+            if (order.getCollate() != null || order.getOpclass() != null) {
+                throw new IllegalArgumentException("ROW_NUMBER 的 ORDER BY 不支持额外的排序规则或运算符");
+            }
+            physicalColumn(order.getExpr(), qualifier, "ROW_NUMBER 的 ORDER BY 只能引用主表字段");
+        }
     }
 
     private static String physicalColumn(SQLExpr expression, String qualifier, String error) {
