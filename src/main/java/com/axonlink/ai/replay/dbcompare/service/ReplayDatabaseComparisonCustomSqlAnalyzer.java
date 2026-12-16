@@ -151,16 +151,17 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 if (table.equals(parsed.sourceTableName())) comment = tableComment;
             }
             var outerNames = parsed.outerTables().stream().filter(table -> !table.grouped()).map(TableBinding::tableName);
-            var names = Stream.concat(outerNames, parsed.lookupColumns().stream().map(LookupColumn::tableName))
-                    .distinct().toList();
+            var lookupNames = parsed.lookupColumns().stream().flatMap(column -> column.tableNames().stream());
+            var names = Stream.concat(outerNames, lookupNames).distinct().toList();
             var metadata = metadataService.inspectTables(connection, schema, names, METADATA_TIMEOUT_SECONDS);
             // PostgreSQL can bind a missing unqualified column to an outer row, even when EXPLAIN succeeds.
             for (var lookup : parsed.lookupColumns()) {
-                var table = metadata.get(lookup.tableName());
-                if (table == null || !table.tableExists()
-                        || table.columns().stream().noneMatch(c -> c.columnName().equals(lookup.columnName()))) {
-                    throw new IllegalArgumentException("日期子查询的表 " + lookup.tableName()
-                            + " 中不存在字段 " + lookup.columnName() + "，请核对取值字段");
+                boolean local = lookup.tableNames().stream().map(metadata::get)
+                        .filter(table -> table != null && table.tableExists())
+                        .anyMatch(table -> table.columns().stream().anyMatch(c -> c.columnName().equals(lookup.columnName())));
+                if (!local) {
+                    throw new IllegalArgumentException(lookup.description() + "的表 " + String.join("、", lookup.tableNames())
+                            + " 中不存在字段 " + lookup.columnName() + "，请核对字段或用表别名限定");
                 }
             }
             ReplayBaseMetadataSnapshot source = metadata.get(parsed.sourceTableName());
@@ -417,13 +418,14 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         });
         boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
-        boolean preserveSqlText = containsJoin || allowedSubqueries.stream()
-                .anyMatch(subquery -> subquery.getQueryBlock().getGroupBy() != null);
+        // Only the grouped IN can have GROUP BY here. Outer JOIN subqueries are added below.
+        boolean groupedIn = allowedSubqueries.stream().anyMatch(subquery -> subquery.getQueryBlock().getGroupBy() != null);
+        boolean preserveSqlText = containsJoin || groupedIn;
         List<TableBinding> outerTables = tableBindings(query, containsJoin, allowedSubqueries);
         Set<String> referencedTables = new LinkedHashSet<>();
         outerTables.forEach(table -> referencedTables.add(table.tableName()));
         referencedTables.addAll(filterTables);
-        lookupColumns.forEach(column -> referencedTables.add(column.tableName()));
+        lookupColumns.forEach(column -> referencedTables.addAll(column.tableNames()));
         statement.accept(new PGASTVisitorAdapter() {
             @Override
             public void preVisit(SQLObject object) {
@@ -433,8 +435,16 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 if (object instanceof SQLVariantRefExpr) {
                     throw new IllegalArgumentException("SQL 不支持参数占位符");
                 }
+                if (groupedIn && object instanceof SQLExprTableSource source
+                        && source.getColumnsDirect() != null && !source.getColumnsDirect().isEmpty()) {
+                    throw new IllegalArgumentException("分组 IN 的基础表不支持列别名列表，请按实际字段分组");
+                }
                 if (object instanceof SQLMethodInvokeExpr function) {
                     String name = function.getMethodName().toUpperCase(Locale.ROOT);
+                    // TO_TIMESTAMP is not on BD's read-only function list.
+                    if (groupedIn && "TO_TIMESTAMP".equals(name)) {
+                        throw new IllegalArgumentException("分组 IN 筛选暂不支持 TO_TIMESTAMP");
+                    }
                     if (function.getOwner() != null || !(FUNCTIONS.contains(name) || AGGREGATES.contains(name))) {
                         throw new IllegalArgumentException("SQL 包含未支持的函数");
                     }
@@ -611,6 +621,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         } else if (expression instanceof SQLBinaryOpExprGroup group && booleanConnector(group.getOperator())) {
             for (SQLExpr item : group.getItems()) forEachWhereLeaf(item, visit);
         } else if (expression instanceof SQLNotExpr not) {
+            if (not.getExpr() instanceof SQLInSubQueryExpr)
+                throw new IllegalArgumentException("暂不支持 NOT IN 子查询，请使用正向的分组 IN 条件");
             forEachWhereLeaf(not.getExpr(), visit);
         } else if (expression != null) {
             visit.accept(expression);
@@ -639,17 +651,13 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         // Identity matters: a matching COUNT elsewhere in the predicate is still forbidden.
         Set<SQLAggregateExpr> counts = Collections.newSetFromMap(new IdentityHashMap<>());
         forEachWhereLeaf(query.getWhere(), leaf -> {
-            if (leaf instanceof SQLInSubQueryExpr in) counts.add(collectGroupedIn(in, allowed, tables));
+            if (leaf instanceof SQLInSubQueryExpr in) counts.add(collectGroupedIn(in, allowed, tables, lookupColumns));
             else collectDateLookup(leaf, allowed, lookupColumns);
         });
         nested.accept(new PGASTVisitorAdapter() {
             @Override public void preVisit(SQLObject object) {
                 if (object instanceof SQLExistsExpr) {
                     throw new IllegalArgumentException("外层 WHERE 支持多个并列的 EXISTS/NOT EXISTS，不支持在 EXISTS 内再嵌套 EXISTS/NOT EXISTS");
-                }
-                if (!counts.isEmpty() && object instanceof SQLExprTableSource source
-                        && source.getColumnsDirect() != null && !source.getColumnsDirect().isEmpty()) {
-                    throw new IllegalArgumentException("分组 IN 的基础表不支持列别名列表，请按实际字段分组");
                 }
                 if (object instanceof SQLAggregateExpr aggregate && !counts.contains(aggregate)) {
                     throw new IllegalArgumentException("EXISTS 内只允许分组 IN 的 HAVING 使用 COUNT(*) 或 COUNT(1)");
@@ -659,7 +667,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     /** A grouped IN only filters rows. Its fields must never become result columns or candidate keys. */
-    private static SQLAggregateExpr collectGroupedIn(SQLInSubQueryExpr in, Set<SQLSelect> allowed, Set<String> tables) {
+    private static SQLAggregateExpr collectGroupedIn(SQLInSubQueryExpr in, Set<SQLSelect> allowed, Set<String> tables,
+                                                      Set<LookupColumn> lookupColumns) {
         SQLSelect select = in.getSubQuery();
         if (in.isNot() || in.isGlobal() || !(in.getExpr() instanceof SQLIdentifierExpr || in.getExpr() instanceof SQLPropertyExpr)
                 || select == null || select.getWithSubQuery() != null
@@ -677,6 +686,12 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                     return column != null && column.equals(localColumn(group.getItems().get(0), table.qualifier()));
                 })) {
             throw new IllegalArgumentException("IN 子查询须从基础表选一列，并按该列 GROUP BY");
+        }
+        if (query.getSelectItem(0).getExpr() instanceof SQLIdentifierExpr id
+                && group.getItems().get(0) instanceof SQLIdentifierExpr) {
+            // An explicit qualifier is already bound above and checked by EXPLAIN.
+            lookupColumns.add(new LookupColumn(sources.stream().map(TableBinding::tableName).distinct().toList(),
+                    sqlIdentifier(id.getName()), "IN 子查询"));
         }
         if (group.getHaving() instanceof SQLBinaryOpExpr comparison && SCALAR_COMPARISONS.contains(comparison.getOperator())) {
             var left = comparison.getLeft();
@@ -738,7 +753,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             result = date.getLeft();
         }
         String name = physicalColumn(result, base.qualifier(), "日期子查询只可返回本表字段或该字段加减 INTERVAL 常量");
-        lookupColumns.add(new LookupColumn(base.tableName(), name));
+        lookupColumns.add(new LookupColumn(List.of(base.tableName()), name, "日期子查询"));
         // Authorize this exact SELECT only. The whole-tree visitor still validates its WHERE and any nested nodes.
         allowed.add(select);
     }
@@ -890,7 +905,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         boolean grouped() { return !aggregates.isEmpty(); }
     }
 
-    record LookupColumn(String tableName, String columnName) {}
+    record LookupColumn(List<String> tableNames, String columnName, String description) {}
 
     record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
                      Set<LookupColumn> lookupColumns, SQLSelect select, boolean containsJoin, boolean preserveSqlText) {

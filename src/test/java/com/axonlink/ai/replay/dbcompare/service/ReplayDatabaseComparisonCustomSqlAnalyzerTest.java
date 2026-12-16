@@ -216,6 +216,15 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "select b.id from txn b where (select id from extra) is not null group by b.id having count(*)=1",
+            "select b.id from txn b where (b.id in (select id from extra)) is true group by b.id having count(*)=1",
+            "select b.id from txn b where b.dt=current_date group by b.id having count(*)=1",
+            "select b.id from txn b where b.dt=current_timestamp group by b.id having count(*)=1",
+            "select b.id from txn b where b.id=:id group by b.id having count(*)=1",
+            "select b.id from txn b where greatest(b.id,1)>0 group by b.id having count(*)=1",
+            "select b.id from txn b where b.dt=to_timestamp('20260101','YYYYMMDD') group by b.id having count(*)=1",
+            "select b.id from txn b where b.id=cast(1 as custom_type) group by b.id having count(*)=1",
+            "select b.id from \"Txn\" b group by b.id having count(1)=1",
             "select id from txn", "select id from txn group by id", "select b.id,b.kind from txn b group by b.id,b.kind having count(1)=1",
             "select b.id from txn b group by b.kind having count(1)=1","select b.id from txn b group by b.id,b.kind having count(1)=1",
             "select c.id from txn b group by c.id having count(1)=1","select b.id from txn b,txn e group by e.id having count(1)=1",
@@ -243,11 +252,58 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
         verifyNoInteractions(registry);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"count((1))", "COUNT(01)", "count(*)"})
+    void groupedFilterAllowsBracketsOnPhysicalJoinsAndLiteralOne(String count) {
+        String sql = EXISTS_OUTER + DETAIL + "c.id in (select b.id from txn b left join (cal d join stats e on e.name=d.name) "
+                + "on b.id=d.id where b.note is not null and d.flag is true and b.s='select' group by b.id having " + count + "=1))";
+        var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql);
+        assertThat(parsed.sql()).isEqualTo(sql);
+        assertThat(parsed.referencedTableNames()).containsExactlyInAnyOrder(MAIN_TABLE, "detail", "txn", "cal", "stats");
+    }
+
+    @Test
+    void unqualifiedGroupedColumnMustExistOnAnInnerTableEvenIfPostgresCanReadItFromOutside() throws Exception {
+        columns("tenant_id");
+        String sql = "select a.tenant_id from acct_master a where not exists (select 1 from detail c "
+                + "where c.tenant_id=a.tenant_id and c.tenant_id in (select tenant_id from cal d, txn b "
+                + "where b.day_id=d.day_id group by tenant_id having count(*)=1))";
+        var id = new ReplayBaseColumnOption("tenant_id", null, 1, true);
+        var day = new ReplayBaseColumnOption("day_id", null, 1, false);
+        var source = new ReplayBaseMetadataSnapshot(true, "acct_master", null, List.of(id));
+        var calendar = new ReplayBaseMetadataSnapshot(true, "cal", null, List.of(day));
+        var missing = new ReplayBaseMetadataSnapshot(true, "txn", null, List.of(day));
+        var present = new ReplayBaseMetadataSnapshot(true, "txn", null, List.of(day, id));
+        var names = List.of("acct_master", "cal", "txn");
+        when(metadataService.inspectTables(connection, "base_schema", names, 5))
+                .thenReturn(Map.of("acct_master", source, "cal", calendar, "txn", missing))
+                .thenReturn(Map.of("acct_master", source, "cal", calendar, "txn", present));
+        assertThatThrownBy(() -> analyzer.analyze(sql)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("IN 子查询").hasMessageContaining("tenant_id");
+        verifyNoInteractions(queryStatement);
+        assertThat(analyzer.analyze(sql).candidateKeyColumns()).containsExactly("tenant_id");
+        verify(metadataService, times(2)).inspectTables(connection, "base_schema", names, 5);
+    }
+
     @Test
     void redundantParenthesesKeepTheGroupedFilterAndDateLookupIntact() {
         String sql = EXISTS_OUTER + DETAIL + "c.id in ((select (b.id) from txn b group by (b.id) having count(*)=1))"
                 + " and c.dt=(select biz - interval '90 days' from cal where id=c.id))";
         assertThat(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql).sql()).isEqualTo(sql);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "exists (select 1 from dates d where d.dt=to_timestamp('20261217','YYYYMMDD'))",
+            "exists (select 1 from dates d(id,dt) where d.id=a.id)",
+            "exists (select 1 from dates d where d.id = current_user)",
+            "exists (select 1 from dates d where d.id = session_user)",
+            "exists (select 1 from dates d where d.id = current_schema)"
+    })
+    void siblingFiltersFollowTheSameRulesAsTheGroupedFilter(String sibling) {
+        String sql = EXISTS_OUTER + DETAIL + MATCH + ") and " + sibling;
+        assertThatThrownBy(() -> analyzer.analyze(sql)).isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
     }
 
     @Test
@@ -256,6 +312,9 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
                 DETAIL + "case when " + MATCH + " then true else false end)",
                 "exists (select 1 from detail c join other x on " + MATCH + ")",
                 DETAIL + "exists (select 1 from txn d where " + MATCH + "))",
+                DETAIL + MATCH + ") and exists (select count(1) from extra)",
+                DETAIL + MATCH + ") and exists (select 1 from extra group by id having count(1)=1)",
+                DETAIL + "not (" + MATCH + "))", DETAIL + "not " + MATCH + ")",
                 DETAIL + MATCH + " and exists (select 1 from extra))", DETAIL + MATCH + " and count(1)=1)",
                 DETAIL + MATCH + " and c.id=coalesce((select id from extra),1))",
                 DETAIL + MATCH + " and c.dt=(select 1 from cal))", DETAIL + MATCH + " and c.dt=(select x+1 from cal))",
