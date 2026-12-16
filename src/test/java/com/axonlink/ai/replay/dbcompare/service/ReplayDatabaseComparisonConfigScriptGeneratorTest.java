@@ -243,6 +243,30 @@ class ReplayDatabaseComparisonConfigScriptGeneratorTest {
     }
 
     @Test
+    void exportsBothOriginalGroupedFiltersAndOnlyTheTwoMainTableFields() {
+        String query = """
+                select a.id, a.amount from acct a where not exists (
+                    select 1 from acct c where c.id=a.id and c.id in (
+                        select b.id from txn b, calendar d where b.txn_dt=d.biz_dt
+                        group by b.id having count(*) = 1
+                    )
+                )""";
+        var columns = List.of(new ReplayDbCompareSqlColumn("id", "id", "BIGINT", 1),
+                new ReplayDbCompareSqlColumn("amount", "amount", "INTEGER", 2));
+        String target = query.replace("count(*) = 1", "count(1) >= 2");
+        var snapshot = table("acct", "账户", "存款组", field("id", "编号", false, 1), field("amount", "余额", false, 2))
+                .withCustomSql(new ReplayDbCompareCustomSql(query, "acct", columns, target, "acct", columns))
+                .withComparisonKey(new ReplayDbCompareKeySelection("SQL_RESULT_KEY", "RESULT_KEY", List.of("id")));
+        var artifact = generator.generateNew("grouped-in", List.of(snapshot));
+        String output = sql(artifact);
+        assertEquals(1, artifact.tableCount());
+        assertEquals(2, artifact.fieldCount());
+        assertTrue(output.contains(query + "\n) result_q) orig"));
+        assertTrue(output.contains(target + "\n) result_q) dest"));
+        assertFalse(output.contains("result_q.\"txn_dt\""));
+    }
+
+    @Test
     void exportsScalarDateFiltersInBothSqlWrappersWithoutAddingCalendarFields() {
         String query = """
                 select a.id, a.amount from acct a where not exists (

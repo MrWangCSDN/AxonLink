@@ -136,6 +136,138 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             + MAIN_TABLE + " kci where ";
     private static final String EXISTS_INNER = "(select 1 from " + AUX_TABLE
             + " kga where kga.gntltr_id=kci.gntltr_id and kga.gntltr_bsn_stcd<>'S')";
+
+    private static final String BILLS = """
+            select loan_duebill_cd, lglpern_cd, rglr_pnp
+            from klna_last_dy_bal klb
+            where not exists (
+                select 1 from klnl_loan_txn b, klna_loan_acct c, kapp_txn_sys_dt d
+                where b.loan_duebill_cd = klb.loan_duebill_cd
+                  and b.core_txn_cd = '9640' and c.cnclac_dt >= d.last_txn_dt
+            ) and not exists (
+                select 1 from klna_loan_acct c
+                where c.loan_duebill_cd = klb.loan_duebill_cd and c.loan_duebill_cd in (
+                    select b.loan_duebill_cd from klnl_loan_txn b, kapp_txn_sys_dt d
+                    where b.loan_txn_ev_id = 'LN_ZCFK' and b.txn_dt = d.last_txn_dt
+                    group by b.loan_duebill_cd having count(*) = 1
+                )
+            ) and not exists (
+                select 1 from klnl_loan_txn klc, kapp_txn_sys_dt ktsd
+                where klc.loan_duebill_cd = klb.loan_duebill_cd
+                  and klc.core_txn_cd = '9620' and klc.txn_dt = ktsd.last_txn_dt
+            )""";
+
+    @Test
+    void groupedMembershipKeepsOnlyTheBalanceKeyAndTheThreeOriginalExclusions() throws Exception {
+        var key = List.of("lglpern_cd", "loan_duebill_cd");
+        var fields = List.of("loan_duebill_cd", "lglpern_cd", "rglr_pnp");
+        columns(fields.toArray(String[]::new));
+        var source = new ReplayBaseMetadataSnapshot(true, "klna_last_dy_bal", null,
+                List.of(new ReplayBaseColumnOption("loan_duebill_cd", null, 1, true),
+                        new ReplayBaseColumnOption("lglpern_cd", null, 2, true),
+                        new ReplayBaseColumnOption("rglr_pnp", null, 3, false)),
+                List.of(new ReplayBaseKeyOption("balance_pk", "PRIMARY_KEY", key)));
+        when(metadataService.inspectTables(connection, "base_schema", List.of(source.tableName()), 5))
+                .thenReturn(Map.of(source.tableName(), source));
+        var prepared = analyzer.prepare(BILLS, fields, key, null);
+        assertThat(prepared.analysis().sourceTableName()).isEqualTo(source.tableName());
+        assertThat(prepared.fields()).extracting("columnName").containsExactlyElementsOf(fields);
+        assertThat(prepared.comparisonKey().columnNames()).isEqualTo(key);
+        assertThat(prepared.analysis().sql()).isEqualTo(BILLS);
+        for (String table : List.of("klna_last_dy_bal", "klnl_loan_txn", "klna_loan_acct", "kapp_txn_sys_dt"))
+            verify(tableStatement).setString(2, table);
+        verify(connection).prepareStatement("EXPLAIN SELECT * FROM (\n" + BILLS + "\n) result_q");
+        var stored = analyzer.prepareStored(prepared.definition(), fields, key, null);
+        assertThat(stored.definition()).isEqualTo(prepared.definition());
+        String target = BILLS.replace("count(*) = 1", "count(1) >= 2");
+        assertThat(analyzer.prepare(BILLS, target, fields, key, null).targetAnalysis().sql()).isEqualTo(target);
+        assertThatThrownBy(() -> analyzer.prepare(BILLS, target.replace("count(1)", "count(b.loan_duebill_cd)"),
+                fields, key, null)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("COUNT");
+    }
+
+    private static final String GROUPED = "select b.id from txn b group by b.id having count(1) = 1";
+    private static final String MATCH = "c.id in (" + GROUPED + ")";
+    private static final String DETAIL = "exists (select 1 from detail c where c.id=kci.item_id and ";
+
+    @ParameterizedTest
+    @ValueSource(strings = {"COUNT ( * ) = 1", "count(1) >= 2", "0 < count(*)", "COUNT(1) <> 0",
+            "count(*) != 3", "COUNT(*) <= 4", "count(1) > -1", "count(*) = +1"})
+    void preservesIndependentCountsAndDateLookupsWithoutExposingFilterFields(String having) {
+        String inner = GROUPED.replace("from txn b", "from txn b join cal d on d.day_id=b.day_id")
+                .replace("count(1) = 1", having);
+        String sql = EXISTS_OUTER + DETAIL + "(c.id in (" + inner + ") or " + MATCH
+                + ") and c.id in (1,2) and c.val=(select day_id from calendar))";
+        var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql);
+        assertThat(parsed.sql()).isEqualTo(sql);
+        assertThat(parsed.referencedTableNames()).containsExactlyInAnyOrder(MAIN_TABLE, "detail", "txn", "cal", "calendar");
+        assertThat(parsed.outerTables()).extracting("tableName").containsExactly(MAIN_TABLE);
+        String single = EXISTS_OUTER + DETAIL + MATCH + ")";
+        assertThat(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(single + ";").sql()).isEqualTo(single);
+    }
+
+    @Test
+    void requiresEvenTheTableOnlyReferencedByGroupedMembershipToBeVisible() throws Exception {
+        var table = trackCatalogLookup();
+        when(tableRows.next()).thenAnswer(call -> !"txn".equals(table.get()));
+        assertThatThrownBy(() -> analyzer.analyze(EXISTS_OUTER + DETAIL + MATCH + ")"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("txn");
+        verifyNoInteractions(queryStatement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "select id from txn", "select id from txn group by id", "select b.id,b.kind from txn b group by b.id,b.kind having count(1)=1",
+            "select b.id from txn b group by b.kind having count(1)=1","select b.id from txn b group by b.id,b.kind having count(1)=1",
+            "select c.id from txn b group by c.id having count(1)=1","select b.id from txn b,txn e group by e.id having count(1)=1",
+            "select b.id from txn b(id,val) group by b.id having count(1)=1",
+            "select b.id from other.txn b group by b.id having count(1)=1",
+            "select b.id from txn b group by b.id having count(b.id)=1", "select id from txn group by id having count(distinct 1)=1",
+            "select id from txn group by id having sum(1)=1", "select id from txn group by id having count(1)=1.5",
+            "select id from txn group by id having count(1) > id","select id from txn group by id having count(1)=1 or count(1)=2",
+            "select id from txn group by id having count(1) over ()=1",
+            "select id from txn group by id having count(1)=1 order by id","select id from txn group by id having count(1)=1 limit 1",
+            "select distinct id from txn group by id having count(1)=1",
+            "select id from (select id from txn) b group by id having count(1)=1",
+            "select id from txn where exists (select 1 from extra) group by id having count(1)=1",
+            "select id from txn where id=(select id from extra) group by id having count(1)=1",
+            "select id from txn where sum(1)=1 group by id having count(*)=1",
+            "select id from txn where row_number() over ()=1 group by id having count(*)=1",
+            "select id from txn group by id having count(*) filter(where id>0)=1",
+            "select id from txn where unapproved(id)>0 group by id having count(*)=1",
+            "select id from txn group by id having count(*)=1 for update","select id into dst from txn group by id having count(*)=1",
+            "select id from txn group by id having count(*)=1 union select id from extra"
+    })
+    void rejectsOutOfScopeMembershipBeforeOpeningTheBaseConnection(String inner) {
+        assertThatThrownBy(() -> analyzer.analyze(EXISTS_OUTER + DETAIL + "c.id in (" + inner + "))"))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyNoInteractions(registry);
+    }
+
+    @Test
+    void redundantParenthesesKeepTheGroupedFilterAndDateLookupIntact() {
+        String sql = EXISTS_OUTER + DETAIL + "c.id in ((select (b.id) from txn b group by (b.id) having count(*)=1))"
+                + " and c.dt=(select biz - interval '90 days' from cal where id=c.id))";
+        assertThat(ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql).sql()).isEqualTo(sql);
+    }
+
+    @Test
+    void membershipPermissionIsLimitedToTheExactPredicateAndCount() {
+        for (String predicate : List.of(DETAIL + "c.id not in (" + GROUPED + "))", MATCH,
+                DETAIL + "case when " + MATCH + " then true else false end)",
+                "exists (select 1 from detail c join other x on " + MATCH + ")",
+                DETAIL + "exists (select 1 from txn d where " + MATCH + "))",
+                DETAIL + MATCH + " and exists (select 1 from extra))", DETAIL + MATCH + " and count(1)=1)",
+                DETAIL + MATCH + " and c.id=coalesce((select id from extra),1))",
+                DETAIL + MATCH + " and c.dt=(select 1 from cal))", DETAIL + MATCH + " and c.dt=(select x+1 from cal))",
+                DETAIL + MATCH + " and c.dt=(select wrong.id from cal))", DETAIL + MATCH + ") and kci.amount=(select id from x)",
+                DETAIL + "c.id in (1,(select id from x)))",
+                DETAIL + MATCH + ") and kci.item_id in (" + GROUPED + ")", DETAIL + MATCH + "); select * from txn")) {
+            assertThatThrownBy(() -> analyzer.analyze(EXISTS_OUTER + predicate)).as(predicate)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        verifyNoInteractions(registry);
+    }
+
     private static final String DUE_DATES = """
             SELECT loan_duebill_cd, lglpern_cd, acd_nastat_cd FROM klna_loan_acct klb
             WHERE klb.corp_loan_duebill_stcd <> '5'

@@ -17,12 +17,15 @@ import com.alibaba.druid.sql.ast.expr.SQLBinaryOperator;
 import com.alibaba.druid.sql.ast.expr.SQLCharExpr;
 import com.alibaba.druid.sql.ast.expr.SQLExistsExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIdentifierExpr;
+import com.alibaba.druid.sql.ast.expr.SQLInSubQueryExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIntegerExpr;
 import com.alibaba.druid.sql.ast.expr.SQLIntervalExpr;
 import com.alibaba.druid.sql.ast.expr.SQLMethodInvokeExpr;
 import com.alibaba.druid.sql.ast.expr.SQLNotExpr;
 import com.alibaba.druid.sql.ast.expr.SQLPropertyExpr;
 import com.alibaba.druid.sql.ast.expr.SQLQueryExpr;
+import com.alibaba.druid.sql.ast.expr.SQLUnaryExpr;
+import com.alibaba.druid.sql.ast.expr.SQLUnaryOperator;
 import com.alibaba.druid.sql.ast.expr.SQLVariantRefExpr;
 import com.alibaba.druid.sql.ast.statement.SQLExprTableSource;
 import com.alibaba.druid.sql.ast.statement.SQLJoinTableSource;
@@ -378,8 +381,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             orderBy.addItem(new SQLIdentifierExpr("\"" + label.replace("\"", "\"\"") + "\""));
         }
         // Legacy execution ordered the projected result by keys, independently of the query's own ORDER BY.
-        if (parsed.containsJoin()) {
-            String ordered = joinedSqlText(parsed.sql(), true) + "\n" + SQLUtils.toSQLString(orderBy, DbType.postgresql)
+        if (parsed.preserveSqlText()) {
+            String ordered = originalSqlText(parsed.sql(), true) + "\n" + SQLUtils.toSQLString(orderBy, DbType.postgresql)
                     + "\n" + SQLUtils.toSQLString(limit, DbType.postgresql);
             return new ReplayDbCompareCustomSqlDraft(parseSql(ordered).sql(), parsed.sourceTableName());
         }
@@ -414,6 +417,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         });
         boolean containsJoin = query.getFrom() instanceof SQLJoinTableSource || allowedSubqueries.stream()
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
+        boolean preserveSqlText = containsJoin || allowedSubqueries.stream()
+                .anyMatch(subquery -> subquery.getQueryBlock().getGroupBy() != null);
         List<TableBinding> outerTables = tableBindings(query, containsJoin, allowedSubqueries);
         Set<String> referencedTables = new LinkedHashSet<>();
         outerTables.forEach(table -> referencedTables.add(table.tableName()));
@@ -423,7 +428,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             @Override
             public void preVisit(SQLObject object) {
                 if (object instanceof SQLSelect nested && nested != select && !allowedSubqueries.contains(nested)) {
-                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 的 EXISTS/NOT EXISTS、其内部 WHERE 比较中的单值日期查询，或 JOIN 右侧的单层分组汇总");
+                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 的 EXISTS/NOT EXISTS、其内部 WHERE 的单值日期比较或分组计数 IN，以及 JOIN 右侧的单层分组汇总");
                 }
                 if (object instanceof SQLVariantRefExpr) {
                     throw new IllegalArgumentException("SQL 不支持参数占位符");
@@ -456,21 +461,21 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             }
         }
         statement.setAfterSemi(false);
-        String normalized = containsJoin ? joinedSqlText(sql, false) : SQLUtils.toSQLString(statement, DbType.postgresql).trim();
+        String normalized = preserveSqlText ? originalSqlText(sql, false) : SQLUtils.toSQLString(statement, DbType.postgresql).trim();
         requireSqlSize(normalized);
-        return new ParsedSql(normalized, outerTables, query, referencedTables, lookupColumns, select, containsJoin);
+        return new ParsedSql(normalized, outerTables, query, referencedTables, lookupColumns, select, containsJoin, preserveSqlText);
     }
 
     // Druid can drop parentheses from "a CROSS JOIN (b RIGHT JOIN c ...)" and change the result rows.
-    // Keep validated JOIN text intact, stripping statement terminators using SQL tokens, never string splitting.
-    private static String joinedSqlText(String sql, boolean removeOuterOrderBy) {
+    // Keep validated JOIN and grouped IN text intact, stripping statement terminators using SQL tokens, never string splitting.
+    private static String originalSqlText(String sql, boolean removeOuterOrderBy) {
         var lexer = SQLParserUtils.createLexer(sql, DbType.postgresql);
         int start = 0;
         int end = -1;
         int depth = 0;
         for (lexer.nextToken(); lexer.token() != Token.EOF; lexer.nextToken()) {
             Token token = lexer.token();
-            if (token == Token.ERROR) throw new IllegalArgumentException("无法识别关联查询中的 SQL 标记");
+            if (token == Token.ERROR) throw new IllegalArgumentException("无法识别查询中的 SQL 标记");
             if (token == Token.SEMI) {
                 if (end >= 0) break;
                 start = lexer.pos();
@@ -481,7 +486,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             if (token == Token.RPAREN) depth--;
             end = lexer.pos();
         }
-        if (end <= start) throw new IllegalArgumentException("未找到有效的关联查询");
+        if (end <= start) throw new IllegalArgumentException("未找到有效的查询");
         return sql.substring(start, end).trim();
     }
 
@@ -583,13 +588,19 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     }
 
     private static String physicalColumn(SQLExpr expression, String qualifier, String error) {
+        String column = localColumn(expression, qualifier);
+        if (column == null) throw new IllegalArgumentException(error);
+        return column;
+    }
+
+    private static String localColumn(SQLExpr expression, String qualifier) {
         if (expression instanceof SQLIdentifierExpr id) return sqlIdentifier(id.getName());
         if (expression instanceof SQLPropertyExpr property && property.getOwner() instanceof SQLIdentifierExpr owner
                 && qualifier.equals(sqlIdentifier(owner.getName()))
                 && !"*".equals(property.getName())) {
             return sqlIdentifier(property.getName());
         }
-        throw new IllegalArgumentException(error);
+        return null;
     }
 
     /** Follow boolean connectors only. Never grant permission to a SELECT buried in another expression. */
@@ -620,28 +631,85 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             throw new IllegalArgumentException("EXISTS 内层仅支持 SELECT 1 或 SELECT *，不支持分组、排序或 DISTINCT");
         }
         SQLSelectItem projection = query.getSelectItem(0);
-        boolean constantOne = projection.getExpr() instanceof SQLIntegerExpr integer
-                && "1".equals(integer.getNumber().toString());
-        boolean bareStar = projection.getExpr() instanceof SQLAllColumnExpr star
-                && star.getOwner() == null
-                && (star.getExcept() == null || star.getExcept().isEmpty())
-                && (star.getReplace() == null || star.getReplace().isEmpty());
-        if (projection.getAlias() != null || !(constantOne || bareStar)) {
+        if (projection.getAlias() != null || !oneOrStar(projection.getExpr())) {
             throw new IllegalArgumentException("EXISTS 内层仅支持无别名的 SELECT 1 或 SELECT *");
         }
+        tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
+        allowed.add(nested);
+        // Identity matters: a matching COUNT elsewhere in the predicate is still forbidden.
+        Set<SQLAggregateExpr> counts = Collections.newSetFromMap(new IdentityHashMap<>());
+        forEachWhereLeaf(query.getWhere(), leaf -> {
+            if (leaf instanceof SQLInSubQueryExpr in) counts.add(collectGroupedIn(in, allowed, tables));
+            else collectDateLookup(leaf, allowed, lookupColumns);
+        });
         nested.accept(new PGASTVisitorAdapter() {
             @Override public void preVisit(SQLObject object) {
                 if (object instanceof SQLExistsExpr) {
                     throw new IllegalArgumentException("外层 WHERE 支持多个并列的 EXISTS/NOT EXISTS，不支持在 EXISTS 内再嵌套 EXISTS/NOT EXISTS");
                 }
-                if (object instanceof SQLAggregateExpr) {
-                    throw new IllegalArgumentException("EXISTS 内层暂不支持聚合函数");
+                if (!counts.isEmpty() && object instanceof SQLExprTableSource source
+                        && source.getColumnsDirect() != null && !source.getColumnsDirect().isEmpty()) {
+                    throw new IllegalArgumentException("分组 IN 的基础表不支持列别名列表，请按实际字段分组");
+                }
+                if (object instanceof SQLAggregateExpr aggregate && !counts.contains(aggregate)) {
+                    throw new IllegalArgumentException("EXISTS 内只允许分组 IN 的 HAVING 使用 COUNT(*) 或 COUNT(1)");
                 }
             }
         });
-        tableBindings(query, false, allowed).forEach(table -> tables.add(table.tableName()));
-        allowed.add(nested);
-        forEachWhereLeaf(query.getWhere(), leaf -> collectDateLookup(leaf, allowed, lookupColumns));
+    }
+
+    /** A grouped IN only filters rows. Its fields must never become result columns or candidate keys. */
+    private static SQLAggregateExpr collectGroupedIn(SQLInSubQueryExpr in, Set<SQLSelect> allowed, Set<String> tables) {
+        SQLSelect select = in.getSubQuery();
+        if (in.isNot() || in.isGlobal() || !(in.getExpr() instanceof SQLIdentifierExpr || in.getExpr() instanceof SQLPropertyExpr)
+                || select == null || select.getWithSubQuery() != null
+                || !(select.getQuery() instanceof SQLSelectQueryBlock query)
+                || query.getDistionOption() != 0 || query.getSelectList().size() != 1
+                || query.getOrderBy() != null || select.getOrderBy() != null) {
+            throw new IllegalArgumentException("EXISTS 的 WHERE 中仅支持单列分组 IN 子查询，不支持 NOT IN、排序或 DISTINCT");
+        }
+        validateClauses(select, query, false);
+        var sources = tableBindings(query, false, allowed);
+        var group = query.getGroupBy();
+        if (group == null || group.getItems().size() != 1 || group.isWithCube() || group.isWithRollUp()
+                || group.isDistinct() || sources.stream().noneMatch(table -> {
+                    String column = localColumn(query.getSelectItem(0).getExpr(), table.qualifier());
+                    return column != null && column.equals(localColumn(group.getItems().get(0), table.qualifier()));
+                })) {
+            throw new IllegalArgumentException("IN 子查询须从基础表选一列，并按该列 GROUP BY");
+        }
+        if (group.getHaving() instanceof SQLBinaryOpExpr comparison && SCALAR_COMPARISONS.contains(comparison.getOperator())) {
+            var left = comparison.getLeft();
+            var right = comparison.getRight();
+            var count = integer(left) ? right : integer(right) ? left : null;
+            if (count instanceof SQLAggregateExpr aggregate && rowCount(aggregate)) {
+                sources.forEach(table -> tables.add(table.tableName()));
+                allowed.add(select);
+                return aggregate;
+            }
+        }
+        throw new IllegalArgumentException("IN 子查询的 HAVING 只支持 COUNT(*) 或 COUNT(1) 与整数比较");
+    }
+
+    private static boolean integer(SQLExpr value) {
+        return value instanceof SQLIntegerExpr || value instanceof SQLUnaryExpr signed
+                && (signed.getOperator() == SQLUnaryOperator.Plus || signed.getOperator() == SQLUnaryOperator.Negative)
+                && signed.getExpr() instanceof SQLIntegerExpr;
+    }
+
+    private static boolean rowCount(SQLAggregateExpr aggregate) {
+        return "COUNT".equalsIgnoreCase(aggregate.getMethodName()) && aggregate.getOwner() == null
+                && aggregate.getOption() == null && aggregate.getOrderBy() == null && aggregate.getLimit() == null
+                && aggregate.getOver() == null && aggregate.getOverRef() == null && aggregate.getFilter() == null
+                && aggregate.getKeep() == null && !aggregate.isWithinGroup() && !aggregate.isIgnoreNulls()
+                && !aggregate.isRespectNulls() && aggregate.getArguments().size() == 1 && oneOrStar(aggregate.getArgument(0));
+    }
+
+    private static boolean oneOrStar(SQLExpr value) {
+        return value instanceof SQLIntegerExpr number && "1".equals(number.getNumber().toString())
+                || value instanceof SQLAllColumnExpr star && star.getOwner() == null
+                && (star.getExcept() == null || star.getExcept().isEmpty())
+                && (star.getReplace() == null || star.getReplace().isEmpty());
     }
 
     /** A scalar comparison preserves SQL's zero-row NULL and multiple-row error semantics. */
@@ -825,7 +893,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
     record LookupColumn(String tableName, String columnName) {}
 
     record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
-                     Set<LookupColumn> lookupColumns, SQLSelect select, boolean containsJoin) {
+                     Set<LookupColumn> lookupColumns, SQLSelect select, boolean containsJoin, boolean preserveSqlText) {
         String sourceTableName() {
             return outerTables.get(0).tableName();
         }
