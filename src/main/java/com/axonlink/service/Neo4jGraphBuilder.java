@@ -93,6 +93,8 @@ public class Neo4jGraphBuilder {
     // 阶段间共享
     private final Map<String, String> simpleToFqn   = new ConcurrentHashMap<>(10000);
     private final Map<String, String> fqnToModule   = new ConcurrentHashMap<>(10000);
+    // 仅保留声明信息，避免在并行建图的两阶段之间持有整个源码 AST。
+    private final Map<String, TypeMethods> methodsByType = new ConcurrentHashMap<>();
 
     // 进度
     private volatile String  phase    = "idle";
@@ -493,6 +495,7 @@ public class Neo4jGraphBuilder {
             }
             return Map.of("error", e.getMessage());
         } finally {
+            methodsByType.clear();
             building = false;
             currentBuildContext = BuildRequestContext.empty();
         }
@@ -574,7 +577,11 @@ public class Neo4jGraphBuilder {
                     String domainKey = DomainKeyResolver.resolveByProjectOrPackage(parentProject, pkg);
                     String filePath  = file.toString();
 
+                    List<String> parents = new ArrayList<>();
                     if (n.isInterface()) {
+                        for (ClassOrInterfaceType ext : n.getExtendedTypes()) {
+                            parents.add(resolveTypeName(ext, cu, importMap));
+                        }
                         interfaceNodes.add(Map.of(
                             "fqn", fqn, "simpleName", simpleName, "module", module,
                             "domainKey", domainKey, "filePath", filePath));
@@ -587,17 +594,30 @@ public class Neo4jGraphBuilder {
                         // implements 边
                         for (ClassOrInterfaceType iface : n.getImplementedTypes()) {
                             String ifaceFqn = resolveTypeName(iface, cu, importMap);
+                            parents.add(ifaceFqn);
                             implementsEdges.add(Map.of("classFqn", fqn, "interfaceFqn", ifaceFqn));
                         }
                         // extends 边
                         for (ClassOrInterfaceType ext : n.getExtendedTypes()) {
                             String parentFqn = resolveTypeName(ext, cu, importMap);
+                            parents.add(parentFqn);
                             extendsEdges.add(Map.of("childFqn", fqn, "parentFqn", parentFqn));
                         }
                     }
 
-                    // 方法声明
+                    // 方法声明。静态导入需要按完整类名和可见方法解析，不能只按方法名全局猜测。
+                    List<StaticMethod> exported = new ArrayList<>();
+                    List<String> inheritable = new ArrayList<>();
                     for (MethodDeclaration method : n.getMethods()) {
+                        if (!method.isPrivate() && !(n.isInterface() && method.isStatic())) {
+                            inheritable.add(method.getNameAsString());
+                        }
+                        if (method.isStatic() && !method.isPrivate()) {
+                            int arity = method.getParameters().size();
+                            exported.add(new StaticMethod(fqn, method.getNameAsString(), arity,
+                                    arity > 0 && method.getParameter(arity - 1).isVarArgs(),
+                                    n.isPublic() && (method.isPublic() || n.isInterface())));
+                        }
                         String sig = fqn + "#" + method.getNameAsString() + "(" +
                             method.getParameters().stream()
                                 .map(p -> p.getTypeAsString().replaceAll("<.*>", "").trim())
@@ -608,6 +628,9 @@ public class Neo4jGraphBuilder {
                             "classFqn", fqn, "lineNo", lineNo));
                     }
 
+                    if (n.isTopLevelType()) {
+                        methodsByType.put(fqn, new TypeMethods(pkg, parents, inheritable, exported));
+                    }
                     super.visit(n, arg);
                 }
             }, null);
@@ -635,6 +658,7 @@ public class Neo4jGraphBuilder {
                 public void visit(ClassOrInterfaceDeclaration clazz, Void arg) {
                     if (clazz.isInterface()) { super.visit(clazz, arg); return; }
                     String classFqn = pkg.isEmpty() ? clazz.getNameAsString() : pkg + "." + clazz.getNameAsString();
+                    var importedMethods = staticImports(cu, pkg, classFqn, clazz);
 
                     // 收集类级字段类型表：fieldName → 字段类型简名
                     // 用于识别 @Autowired / 普通字段的 fieldName.method() 调用
@@ -692,7 +716,7 @@ public class Neo4jGraphBuilder {
                             @Override
                             public void visit(MethodCallExpr call, Void a) {
                                 super.visit(call, a);
-                                processCall(call, callerSig, classFqn, cu, importMap, sysUtilVarMap, fieldTypeMap);
+                                processCall(call, callerSig, classFqn, cu, importMap, sysUtilVarMap, fieldTypeMap, importedMethods);
                             }
                         }, null);
                     }
@@ -704,28 +728,87 @@ public class Neo4jGraphBuilder {
         }
     }
 
-    private void processCall(MethodCallExpr call, String callerSig, String callerClassFqn,
-                              CompilationUnit cu, Map<String, String> importMap) {
-        processCall(call, callerSig, callerClassFqn, cu, importMap, Map.of(), Map.of());
+    private record StaticMethod(String owner, String name, int arity, boolean varargs, boolean publicAccess) {
+        boolean accepts(int count) {
+            return varargs ? count >= arity - 1 : count == arity;
+        }
     }
 
-    private void processCall(MethodCallExpr call, String callerSig, String callerClassFqn,
-                              CompilationUnit cu, Map<String, String> importMap,
-                              Map<String, SysUtilResolvedTarget> sysUtilVarMap) {
-        processCall(call, callerSig, callerClassFqn, cu, importMap, sysUtilVarMap, Map.of());
+    private record TypeMethods(String pkg, List<String> parents, List<String> inheritable,
+                               List<StaticMethod> exported) {}
+
+    private Map<String, List<StaticMethod>> staticImports(CompilationUnit cu, String pkg, String classFqn,
+                                                          ClassOrInterfaceDeclaration caller) {
+        Map<String, List<StaticMethod>> named = new HashMap<>();
+        Map<String, List<StaticMethod>> wildcard = new HashMap<>();
+        for (var imp : cu.getImports()) {
+            if (!imp.isStatic()) continue;
+            String name = imp.getNameAsString();
+            int dot = name.lastIndexOf('.');
+            if (dot < 0) continue;
+            String owner = imp.isAsterisk() ? name : name.substring(0, dot);
+            TypeMethods source = methodsByType.get(owner);
+            if (source == null) {
+                // 未纳入扫描的显式导入不能被通配符中的同名业务方法替代。
+                if (!imp.isAsterisk()) named.computeIfAbsent(imp.getName().getIdentifier(), ignored -> new ArrayList<>());
+                continue;
+            }
+            for (StaticMethod method : source.exported()) {
+                if (!method.publicAccess() && !source.pkg().equals(pkg)) continue;
+                if (!imp.isAsterisk() && !method.name().equals(imp.getName().getIdentifier())) continue;
+                var candidates = imp.isAsterisk() ? wildcard : named;
+                candidates.computeIfAbsent(method.name(), ignored -> new ArrayList<>()).add(method);
+            }
+        }
+        // 类成员（含继承的方法）优先于单项导入，单项导入优先于通配符。
+        wildcard.putAll(named);
+        if (wildcard.isEmpty()) return Map.of();
+        caller.getMethods().forEach(m -> wildcard.remove(m.getNameAsString()));
+        TypeMethods type = methodsByType.get(classFqn);
+        if (type == null || type.parents().isEmpty() || wildcard.isEmpty()) return wildcard;
+        var pending = new ArrayDeque<>(type.parents());
+        Set<String> seen = new HashSet<>();
+        while (!pending.isEmpty() && !wildcard.isEmpty()) {
+            String parent = pending.remove();
+            if (!seen.add(parent)) continue;
+            TypeMethods inherited = methodsByType.get(parent);
+            if (inherited == null) continue;
+            inherited.inheritable().forEach(wildcard::remove);
+            pending.addAll(inherited.parents());
+        }
+        return wildcard;
+    }
+
+    private String uniqueOwner(List<StaticMethod> candidates, int argumentCount) {
+        String owner = null;
+        for (StaticMethod method : candidates) {
+            if (!method.accepts(argumentCount)) continue;
+            if (owner != null && !owner.equals(method.owner())) return null;
+            owner = method.owner();
+        }
+        return owner;
     }
 
     private void processCall(MethodCallExpr call, String callerSig, String callerClassFqn,
                               CompilationUnit cu, Map<String, String> importMap,
                               Map<String, SysUtilResolvedTarget> sysUtilVarMap,
-                              Map<String, String> fieldTypeMap) {
+                              Map<String, String> fieldTypeMap,
+                              Map<String, List<StaticMethod>> importedMethods) {
         Optional<Expression> scopeOpt = call.getScope();
         String methodName = call.getNameAsString();
         int lineNo = call.getBegin().map(p -> p.line).orElse(-1);
 
-        // 形式0：无 scope → 同类内部方法调用，如 d1()
-        // 排除 log.xxx()、super.xxx() 等常见噪声
+        // 形式0：没有类名前缀的调用可能来自 import static。候选不唯一时不跨类连边。
         if (scopeOpt.isEmpty()) {
+            var candidates = importedMethods.get(methodName);
+            if (candidates != null) {
+                String owner = uniqueOwner(candidates, call.getArguments().size());
+                if (owner != null) {
+                    callsEdges.add(Map.of("callerSig", callerSig, "targetFqn", owner,
+                            "methodName", methodName, "lineNo", lineNo, "type", "CALLS"));
+                }
+                return;
+            }
             String excludedMethods = "toString|hashCode|equals|getClass|notify|notifyAll|wait";
             if (!methodName.matches(excludedMethods) && isIncluded(callerClassFqn)) {
                 callsEdges.add(Map.of(
@@ -1527,6 +1610,7 @@ public class Neo4jGraphBuilder {
     }
 
     private void clearBuffers() {
+        methodsByType.clear();
         classNodes.clear(); interfaceNodes.clear(); methodNodes.clear();
         tableNodes.clear();
         daoMethodNodes.clear();
