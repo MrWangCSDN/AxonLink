@@ -420,8 +420,17 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                 .anyMatch(subquery -> subquery.getQueryBlock().getFrom() instanceof SQLJoinTableSource);
         // Only the grouped IN can have GROUP BY here. Outer JOIN subqueries are added below.
         boolean groupedIn = allowedSubqueries.stream().anyMatch(subquery -> subquery.getQueryBlock().getGroupBy() != null);
-        boolean preserveSqlText = containsJoin || groupedIn;
-        List<TableBinding> outerTables = tableBindings(query, containsJoin, allowedSubqueries);
+        SQLSelectQueryBlock projectionQuery;
+        List<TableBinding> outerTables;
+        if (query.getFrom() instanceof SQLSubqueryTableSource derived) {
+            outerTables = List.of(numberedSource(query, derived));
+            allowedSubqueries.add(derived.getSelect());
+            projectionQuery = derived.getSelect().getQueryBlock();
+        } else {
+            outerTables = tableBindings(query, containsJoin, allowedSubqueries);
+            projectionQuery = query;
+        }
+        boolean preserveSqlText = containsJoin || groupedIn || projectionQuery != query;
         Set<String> referencedTables = new LinkedHashSet<>();
         outerTables.forEach(table -> referencedTables.add(table.tableName()));
         referencedTables.addAll(filterTables);
@@ -430,7 +439,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
             @Override
             public void preVisit(SQLObject object) {
                 if (object instanceof SQLSelect nested && nested != select && !allowedSubqueries.contains(nested)) {
-                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 的 EXISTS/NOT EXISTS、其内部 WHERE 的单值日期比较或分组计数 IN，以及 JOIN 右侧的单层分组汇总");
+                    throw new IllegalArgumentException("子查询仅支持外层 WHERE 的 EXISTS/NOT EXISTS、其内部 WHERE 的单值日期比较或分组计数 IN、JOIN 右侧的单层分组汇总，以及单层 ROW_NUMBER 分组取首行");
                 }
                 if (object instanceof SQLVariantRefExpr) {
                     throw new IllegalArgumentException("SQL 不支持参数占位符");
@@ -446,7 +455,7 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
                         throw new IllegalArgumentException("分组 IN 筛选暂不支持 TO_TIMESTAMP");
                     }
                     if ("ROW_NUMBER".equals(name)) {
-                        validateRowNumber(function, query, outerTables.get(0).qualifier());
+                        validateRowNumber(function, projectionQuery, outerTables.get(0).qualifier());
                     } else if (function.getOwner() != null || !(FUNCTIONS.contains(name) || AGGREGATES.contains(name))) {
                         String hint = name.length() <= 100 && IDENTIFIER.matcher(name.toLowerCase(Locale.ROOT)).matches()
                                 ? "：" + name : "";
@@ -476,7 +485,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         statement.setAfterSemi(false);
         String normalized = preserveSqlText ? originalSqlText(sql, false) : SQLUtils.toSQLString(statement, DbType.postgresql).trim();
         requireSqlSize(normalized);
-        return new ParsedSql(normalized, outerTables, query, referencedTables, lookupColumns, select, containsJoin, preserveSqlText);
+        return new ParsedSql(normalized, outerTables, query, projectionQuery, referencedTables, lookupColumns,
+                select, containsJoin, preserveSqlText);
     }
 
     // Druid can drop parentheses from "a CROSS JOIN (b RIGHT JOIN c ...)" and change the result rows.
@@ -553,6 +563,58 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
         }
         String qualifier = source.getAlias() == null ? table : sqlIdentifier(source.getAlias());
         return new TableBinding(table, qualifier, Set.of(), Set.of());
+    }
+
+    // The outer query filters the generated sequence, even when its name also exists on the base table.
+    // Retain both levels for execution, but resolve the table and validate the window against the inner input.
+    private static TableBinding numberedSource(SQLSelectQueryBlock outer, SQLSubqueryTableSource derived) {
+        SQLSelect select = derived.getSelect();
+        if (derived.getAlias() == null || !derived.getColumns().isEmpty() || select.getWithSubQuery() != null
+                || !(select.getQuery() instanceof SQLSelectQueryBlock inner)
+                || !(inner.getFrom() instanceof SQLExprTableSource)
+                || inner.getDistionOption() != 0 || inner.getGroupBy() != null
+                || inner.getOrderBy() != null || select.getOrderBy() != null
+                || outer.getDistionOption() != 0 || outer.getGroupBy() != null) {
+            throw new IllegalArgumentException("FROM 子查询仅支持单张基础表用 ROW_NUMBER 分组取首行，请设置子查询别名");
+        }
+        validateClauses(select, inner, false);
+        var base = physicalTable(inner.getFrom(), true);
+        String sequence = null;
+        Set<String> outputs = new HashSet<>();
+        for (var item : inner.getSelectList()) {
+            String name;
+            if (item.getExpr() instanceof SQLAggregateExpr row && "ROW_NUMBER".equalsIgnoreCase(row.getMethodName())) {
+                if (sequence != null || item.getAlias() == null) {
+                    throw new IllegalArgumentException("FROM 子查询仅支持一个带别名的 ROW_NUMBER 序号列");
+                }
+                sequence = sqlIdentifier(item.getAlias());
+                name = sequence;
+            } else {
+                name = forwardedColumn(item, base.qualifier());
+            }
+            if (!outputs.add(name)) throw new IllegalArgumentException("FROM 子查询的结果字段名重复：" + name);
+        }
+        String alias = sqlIdentifier(derived.getAlias());
+        if (sequence == null || !(outer.getWhere() instanceof SQLBinaryOpExpr condition)
+                || condition.getOperator() != SQLBinaryOperator.Equality
+                || !sequence.equals(localColumn(condition.getLeft(), alias))
+                || !(condition.getRight() instanceof SQLIntegerExpr number) || !"1".equals(number.getNumber().toString())) {
+            throw new IllegalArgumentException("FROM 子查询须用 ROW_NUMBER 分组编号，外层 WHERE 仅支持序号列 = 1");
+        }
+        for (var item : outer.getSelectList()) {
+            String name = forwardedColumn(item, alias);
+            if (!outputs.contains(name)) throw new IllegalArgumentException("ROW_NUMBER 子查询未输出字段：" + name);
+        }
+        return base;
+    }
+
+    private static String forwardedColumn(SQLSelectItem item, String qualifier) {
+        String message = "ROW_NUMBER 分组取首行时，其余字段只能从当前表直接选取并保留原字段名";
+        String name = physicalColumn(item.getExpr(), qualifier, message);
+        if (item.getAlias() != null && !name.equals(sqlIdentifier(item.getAlias()))) {
+            throw new IllegalArgumentException(message);
+        }
+        return name;
     }
 
     // Authorize this SELECT only. Nested SELECTs and every function are still checked by the whole-tree visitor.
@@ -939,7 +1001,8 @@ public class ReplayDatabaseComparisonCustomSqlAnalyzer {
 
     record LookupColumn(List<String> tableNames, String columnName, String description) {}
 
-    record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query, Set<String> referencedTableNames,
+    record ParsedSql(String sql, List<TableBinding> outerTables, SQLSelectQueryBlock query,
+                     SQLSelectQueryBlock projectionQuery, Set<String> referencedTableNames,
                      Set<LookupColumn> lookupColumns, SQLSelect select, boolean containsJoin, boolean preserveSqlText) {
         String sourceTableName() {
             return outerTables.get(0).tableName();

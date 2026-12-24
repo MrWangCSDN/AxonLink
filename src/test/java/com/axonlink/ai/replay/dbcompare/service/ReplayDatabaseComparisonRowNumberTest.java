@@ -12,6 +12,73 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class ReplayDatabaseComparisonRowNumberTest {
+    static final String LATEST_RENEWAL = """
+            select tmp.loan_duebill_cd, tmp.loan_acnum, tmp.rnew_sn
+            from (select loan_duebill_cd, loan_acnum,
+                         row_number () over (partition by loan_duebill_cd order by rnew_sn desc) as rnew_sn
+                  from klnb_extd) tmp where rnew_sn = 1""";
+
+    @Test
+    void bdBackfillKeepsTheNumberedResultFilterAndThePhysicalTable() throws Exception {
+        var source = BdTssBackfillPlan.query("(" + LATEST_RENEWAL + ") orig", "", "", null, null);
+        var target = BdTssBackfillPlan.query("(select result_q.loan_duebill_cd, result_q.loan_acnum, "
+                + "result_q.rnew_sn from (" + LATEST_RENEWAL + ") result_q) dest", "", "", null, null);
+        assertThat(source.sql()).isEqualTo(LATEST_RENEWAL);
+        assertThat(target.sql()).isEqualTo(source.sql());
+        var parsed = ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(source.sql());
+        assertThat(parsed.sourceTableName()).isEqualTo("klnb_extd");
+        assertThat(parsed.referencedTableNames()).containsExactly("klnb_extd");
+
+        try (var db = java.sql.DriverManager.getConnection("jdbc:h2:mem:latest_renewal;MODE=PostgreSQL");
+             var statement = db.createStatement()) {
+            statement.execute("create table klnb_extd(loan_duebill_cd int, loan_acnum int, rnew_sn int)");
+            statement.execute("insert into klnb_extd values (1,100,3),(1,110,7),(2,200,9)");
+            try (var rows = statement.executeQuery(source.sql() + " order by loan_duebill_cd")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt("loan_acnum")).isEqualTo(110);
+                assertThat(rows.getInt("rnew_sn")).isOne();
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt("loan_acnum")).isEqualTo(200);
+                assertThat(rows.getInt("rnew_sn")).isOne();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    @Test
+    void numberedSourceKeepsItsWindowWhenApplyingAnOuterResultLimit() {
+        var analyzer = new ReplayDatabaseComparisonCustomSqlAnalyzer(null, null, null);
+        var draft = analyzer.prepareDraft(new ReplayDbCompareCustomSqlDraftRequest(LATEST_RENEWAL, 5L,
+                List.of("loan_duebill_cd"), List.of(new ReplayDbCompareSqlColumn(
+                        "loan_duebill_cd", "loan_duebill_cd", "int4", 1))));
+        assertThat(draft.sql()).startsWith(LATEST_RENEWAL).contains("ORDER BY \"loan_duebill_cd\"", "LIMIT 5");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "select tmp.id from (select id, 1 as rn from acct) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from public.acct) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct join other on true) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from (select id,seq from acct) t) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct limit 1) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct for update) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct where id in (select id from t)) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct where bad_fn(id)=0) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where id=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=1 or id=2",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=2",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp",
+            "select tmp.seq from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=1",
+            "select t.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as id from acct) tmp where id=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp(x,y) where rn=1",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=?",
+            "select tmp.id from (select id, row_number() over (partition by id order by seq) as rn from acct) tmp where rn=1; delete from acct"
+    })
+    void refusesUnrelatedOrUnsafeDerivedQueries(String sql) {
+        assertThatIllegalArgumentException().isThrownBy(() -> ReplayDatabaseComparisonCustomSqlAnalyzer.parseSql(sql));
+    }
+
     @Test
     void backfillKeepsTheBusinessPartitionColumnDespiteAnIdenticallyNamedOutputAlias() {
         String bd = """

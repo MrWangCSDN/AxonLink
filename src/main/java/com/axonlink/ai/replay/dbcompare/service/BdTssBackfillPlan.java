@@ -43,14 +43,6 @@ final class BdTssBackfillPlan {
         this.analyzer = analyzer;
     }
 
-    record Identity(String source, String code) {
-        boolean hasTableSubscript() {
-            if (code.equals(source)) return true;
-            if (!code.startsWith(source + "_")) return false;
-            return code.substring(source.length() + 1).matches("[1-9][0-9]*");
-        }
-    }
-
     /** customSql is populated when the incoming SQL requires a new native custom registration definition. */
     record Selection(List<ReplayDbCompareField> fields, ReplayDbCompareKeySelection key,
                      ReplayDbCompareCustomSql customSql, Long compareLimit) {}

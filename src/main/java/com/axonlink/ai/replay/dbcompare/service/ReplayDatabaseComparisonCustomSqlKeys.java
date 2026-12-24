@@ -114,7 +114,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
      */
     private static void validateProjection(ParsedSql parsed, TableBinding first, Set<String> columns,
                                            Set<String> visible, boolean joined) {
-        if (parsed.query().getFrom() instanceof SQLExprTableSource table
+        if (parsed.projectionQuery().getFrom() instanceof SQLExprTableSource table
                 && table.getColumnsDirect() != null && !table.getColumnsDirect().isEmpty()) {
             throw new IllegalArgumentException("请在 SELECT 中指定别名，不能在 FROM 中重命名首表字段");
         }
@@ -173,7 +173,7 @@ final class ReplayDatabaseComparisonCustomSqlKeys {
                 return false;
             }
         };
-        for (var item : parsed.query().getSelectList()) {
+        for (var item : parsed.projectionQuery().getSelectList()) {
             if (joined && item.getExpr() instanceof SQLAllColumnExpr star && star.getOwner() == null) {
                 throw new IllegalArgumentException("多表查询请使用外层 FROM 首表的别名.* 或逐列指定首表字段");
             }

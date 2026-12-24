@@ -158,6 +158,35 @@ class ReplayDatabaseComparisonCustomSqlAnalyzerTest {
             )""";
 
     @Test
+    void numberedDerivedQueriesValidateBaseColumnsAndUseFinalKeysForBothSidesAndStoredVersions() throws Exception {
+        String sql = ReplayDatabaseComparisonRowNumberTest.LATEST_RENEWAL;
+        String target = sql.replace("where rnew_sn", "where tmp.rnew_sn");
+        var key = List.of("loan_duebill_cd", "rnew_sn");
+        var fields = List.of("loan_duebill_cd", "loan_acnum", "rnew_sn");
+        columns(fields.toArray(String[]::new));
+        var source = new ReplayBaseMetadataSnapshot(true, "klnb_extd", null,
+                List.of(new ReplayBaseColumnOption("loan_duebill_cd", null, 1, true),
+                        new ReplayBaseColumnOption("loan_acnum", null, 2, false),
+                        new ReplayBaseColumnOption("rnew_sn", null, 3, true)),
+                List.of(new ReplayBaseKeyOption("extd_pk", "PRIMARY_KEY", key)));
+        when(metadataService.inspectTables(connection, "base_schema", List.of(source.tableName()), 5))
+                .thenReturn(Map.of(source.tableName(), source));
+        var prepared = analyzer.prepare(sql, target, fields, key, null);
+        assertThat(prepared.analysis().sourceTableName()).isEqualTo("klnb_extd");
+        assertThat(prepared.targetAnalysis().sql()).isEqualTo(target);
+        assertThat(prepared.comparisonKey().columnNames()).isEqualTo(key);
+        verify(connection).prepareStatement("EXPLAIN SELECT * FROM (\n" + sql + "\n) result_q");
+        verify(connection).prepareStatement("EXPLAIN SELECT * FROM (\n" + target + "\n) result_q");
+        assertThat(analyzer.prepareStored(prepared.definition(), fields, key, null).definition())
+                .isEqualTo(prepared.definition());
+        assertThatThrownBy(() -> analyzer.analyze(sql.replace("order by rnew_sn", "order by unknown_column")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unknown_column");
+        columns("loan_duebill_cd", "loan_acnum");
+        assertThatThrownBy(() -> analyzer.analyze(sql.replace(", tmp.rnew_sn", "")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("rnew_sn");
+    }
+
+    @Test
     void groupedMembershipKeepsOnlyTheBalanceKeyAndTheThreeOriginalExclusions() throws Exception {
         var key = List.of("lglpern_cd", "loan_duebill_cd");
         var fields = List.of("loan_duebill_cd", "lglpern_cd", "rglr_pnp");

@@ -2,6 +2,7 @@ package com.axonlink.ai.replay.dbcompare.controller;
 
 import com.axonlink.ai.daoindex.config.DaoIndexAnalysisProperties;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseColumnOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseTableOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareAuditPage;
@@ -22,6 +23,7 @@ import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionPage;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionSummary;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareVersionTablePage;
 import com.axonlink.ai.replay.dbcompare.service.ReplayBaseDatabaseUnavailableException;
+import com.axonlink.ai.replay.dbcompare.service.BdTssBackfillScript;
 import com.axonlink.ai.replay.dbcompare.service.ReplayBaseMetadataService;
 import com.axonlink.ai.replay.dbcompare.service.ReplayBasePrimaryKeyMissingException;
 import com.axonlink.ai.replay.dbcompare.service.ReplayBasePrimaryKeysRequiredException;
@@ -135,6 +137,41 @@ class ReplayDatabaseComparisonControllerTest {
         when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
         mvc.perform(multipart(url).file(upload)).andExpect(status().isBadRequest());
         verifyNoInteractions(service);
+    }
+
+    @Test
+    void bdBackfillReturnsEachLineAndFailureCountWhenTheFileContainsABadRow() throws Exception {
+        when(resolver.resolve(any())).thenReturn(authenticated("editor", "编辑人", "200"));
+        String json = """
+                {"sourceTableName":"acct","comparisonCode":"acct","configurationName":"账户",
+                 "partitionNum":1,"sampleLimit":100,"maxPartitionNum":64,"origSql":"acct","destSql":"acct",
+                 "fields":[{"name":"id","type":"1","memo":null,"oldIndex":1,"newIndex":1,"key":true}]}
+                """;
+        String encoded = java.util.Base64.getEncoder().encodeToString(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        String script = "-- BD TSS BACKFILL V1\nSELECT 1;\n\nSELECT '" + encoded + "' AS bd_tss_config;\n";
+        var upload = new MockMultipartFile("file", "bd.sql", "application/sql",
+                script.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        when(service.backfillBd(any(), eq(new ReplayIssueOperator("editor", "编辑人")))).thenAnswer(invocation -> {
+            List<BdTssBackfillScript.Row> rows = invocation.getArgument(0);
+            assertEquals(2, rows.size());
+            var bad = rows.get(0);
+            var good = rows.get(1);
+            return BdTssBackfillResult.from(List.of(
+                    new BdTssBackfillResult.Item(bad.lineNumber(), null, null, BdTssBackfillResult.Status.FAILED, bad.error()),
+                    new BdTssBackfillResult.Item(good.lineNumber(), good.entry().sourceTableName(),
+                            good.entry().comparisonCode(), BdTssBackfillResult.Status.UPDATED, "已回补")));
+        });
+        mvc.perform(multipart("/api/ai/parallel-replay/database-comparison-fields/bd-backfill").file(upload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.failed").value(1))
+                .andExpect(jsonPath("$.data.updated").value(1))
+                .andExpect(jsonPath("$.data.skipped").value(0))
+                .andExpect(jsonPath("$.data.items[0].lineNumber").value(2))
+                .andExpect(jsonPath("$.data.items[0].status").value("FAILED"))
+                .andExpect(jsonPath("$.data.items[0].message").isNotEmpty())
+                .andExpect(jsonPath("$.data.items[1].lineNumber").value(4))
+                .andExpect(jsonPath("$.data.items[1].comparisonCode").value("acct"));
     }
 
     @Test

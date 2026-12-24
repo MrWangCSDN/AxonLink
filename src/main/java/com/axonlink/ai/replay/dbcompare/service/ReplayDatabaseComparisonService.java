@@ -1,6 +1,10 @@
 package com.axonlink.ai.replay.dbcompare.service;
 
 import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult.Item;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult.Status;
+import com.axonlink.ai.replay.dbcompare.service.BdTssBackfillScript.Identity;
+import com.axonlink.ai.replay.dbcompare.service.BdTssBackfillScript.Row;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareKeySelection;
 import com.axonlink.ai.replay.dbcompare.config.ReplayDatabaseComparisonProperties;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayDbCompareChangeType;
@@ -48,11 +52,14 @@ import com.axonlink.ai.replay.dto.ReplayDatabaseTablePersonRow;
 import com.axonlink.ai.replay.persistence.ReplayDatabaseTablePersonDao;
 import com.axonlink.ai.user.entity.SysUser;
 import com.axonlink.ai.user.persistence.SysUserDao;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
@@ -67,10 +74,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 public class ReplayDatabaseComparisonService {
 
+    private static final Logger log = LoggerFactory.getLogger(ReplayDatabaseComparisonService.class);
     private static final String MISSING_FIELDS_LABEL = "比对字段母库中不存在";
     private static final String MISSING_CONDITION_FIELDS_LABEL = "条件字段母库中不存在";
     private static final String TABLE_MISSING_LABEL = "母库表已删除";
@@ -104,6 +114,7 @@ public class ReplayDatabaseComparisonService {
     private final ReplayDatabaseComparisonLegacyAuditDetailAdapter legacyAuditDetailAdapter =
             new ReplayDatabaseComparisonLegacyAuditDetailAdapter();
     private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate backfillTransaction;
     private final ReplayDatabaseComparisonCodeAllocator codeAllocator;
     private final Clock clock;
     private ReplayDatabaseComparisonProperties partitionProperties =
@@ -157,52 +168,73 @@ public class ReplayDatabaseComparisonService {
         }));
     }
 
-    public BdTssBackfillResult backfillBd(List<BdTssBackfillScript.Entry> entries, ReplayIssueOperator operator) {
+    public BdTssBackfillResult backfillBd(List<Row> rows, ReplayIssueOperator operator) {
         Actor actor = requireActor(operator);
-        if (entries.isEmpty()) return BdTssBackfillResult.from(List.of());
-        return transactionTemplate.execute(status -> {
-            var codes = entries.stream().map(BdTssBackfillScript.Entry::comparisonCode).distinct().toList();
-            var registrations = dao.findActiveForBackfill(metadataService.schemaName(), codes).stream().collect(java.util.stream.Collectors.groupingBy(
-                    row -> new BdTssBackfillPlan.Identity(row.sourceTableName(), row.comparisonCode())));
-            var planner = new BdTssBackfillPlan(metadataService, scopeCompiler, customSqlAnalyzer);
-            var results = new ArrayList<BdTssBackfillResult.Item>();
-            var updates = new ArrayList<BdTssBackfillPlan.Update>();
-            for (var entry : entries) {
-                var identity = new BdTssBackfillPlan.Identity(entry.sourceTableName(), entry.comparisonCode());
-                var matches = registrations.getOrDefault(identity, List.of());
-                if (!identity.hasTableSubscript() || matches.size() != 1) {
-                    String message = matches.size() > 1 ? "多个有效登记使用同一来源表及配置编号" : "未匹配该表及下标的有效登记";
-                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
-                            BdTssBackfillResult.Status.SKIPPED, message));
-                    continue;
-                }
-                var current = matches.get(0);
-                BdTssBackfillPlan.Update plan;
-                try {
-                    partitionForSave(entry.partitionNum(), ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(current), operator);
-                    sampleForSave(entry.sampleLimit(), current.sampleLimit(), operator);
-                    maximumForSave(entry.maxPartitionNum(), current.maxPartitionNum());
-                    plan = planner.prepare(current, entry);
-                } catch (IllegalArgumentException e) {
-                    throw new IllegalArgumentException("配置 " + entry.comparisonCode() + "：" + e.getMessage(), e);
-                }
-                if (plan.details().isEmpty()) {
-                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
-                            BdTssBackfillResult.Status.UNCHANGED, "配置相同"));
-                } else {
-                    updates.add(plan);
-                    results.add(new BdTssBackfillResult.Item(entry.sourceTableName(), entry.comparisonCode(),
-                            BdTssBackfillResult.Status.UPDATED, "已回补"));
-                }
+        var lookup = backfillLookup(rows);
+        var planner = new BdTssBackfillPlan(metadataService, scopeCompiler, customSqlAnalyzer);
+        var results = new ArrayList<Item>(rows.size());
+        for (Row row : rows) {
+            var attempt = new BdTssBackfillAttempt(row);
+            if (row.error() != null) {
+                results.add(attempt.result(Status.FAILED, row.error()));
+                continue;
             }
-            updates.sort(Comparator.comparingLong(plan -> plan.current().id()));
-            LocalDateTime now = LocalDateTime.now(clock);
-            for (var plan : updates) applyBdBackfill(plan, planner, actor, now);
-            return BdTssBackfillResult.from(results);
-        });
+            try {
+                results.add(backfillOne(attempt, lookup.apply(row.identity()), planner, operator, actor));
+            } catch (RuntimeException failure) {
+                // Catch outside executeWithoutResult: the failed transaction has already been rolled back.
+                results.add(attempt.failed(failure));
+            }
+        }
+        return BdTssBackfillResult.from(results);
     }
 
-    private void applyBdBackfill(BdTssBackfillPlan.Update plan, BdTssBackfillPlan planner, Actor actor, LocalDateTime now) {
+    private Function<Identity, List<ReplayDbCompareRegistration>> backfillLookup(List<Row> rows) {
+        var codes = rows.stream().filter(row -> row.error() == null)
+                .map(row -> row.identity().comparisonCode()).distinct().toList();
+        if (codes.isEmpty()) return key -> List.of();
+        String schema = metadataService.schemaName();
+        try {
+            var registrations = dao.findActiveForBackfill(schema, codes).stream().collect(Collectors.groupingBy(
+                    row -> new Identity(row.sourceTableName(), row.comparisonCode())));
+            return key -> registrations.getOrDefault(key, List.of());
+        } catch (RuntimeException failure) {
+            // A damaged stored registration must not make all other rows unreadable.
+            log.warn("BD 回补批量读取登记失败，改为按配置读取，异常类型 {}", failure.getClass().getName());
+            return key -> dao.findActiveForBackfill(schema, List.of(key.comparisonCode())).stream()
+                    .filter(row -> key.sourceTableName().equals(row.sourceTableName())
+                            && key.comparisonCode().equals(row.comparisonCode())).toList();
+        }
+    }
+
+    private Item backfillOne(BdTssBackfillAttempt attempt, List<ReplayDbCompareRegistration> matches,
+                             BdTssBackfillPlan planner, ReplayIssueOperator operator, Actor actor) {
+        if (!attempt.row.identity().hasTableSubscript() || matches.size() != 1) {
+            String message = matches.size() > 1 ? "多个有效登记使用同一来源表及配置编号" : "未匹配该表及下标的有效登记";
+            return attempt.result(Status.SKIPPED, message);
+        }
+        var current = matches.get(0);
+        var entry = attempt.row.entry();
+        attempt.step = "读取分区数";
+        partitionForSave(entry.partitionNum(), ReplayDatabaseComparisonConfigScriptGenerator.effectiveTssPartitionNum(current), operator);
+        attempt.step = "样本数";
+        sampleForSave(entry.sampleLimit(), current.sampleLimit(), operator);
+        attempt.step = "校验配置";
+        maximumForSave(entry.maxPartitionNum(), current.maxPartitionNum());
+        var plan = planner.prepare(current, entry);
+        if (plan.details().isEmpty()) return attempt.result(Status.UNCHANGED, "配置相同");
+
+        // All writes use the same result database transaction and optimistic version check.
+        attempt.step = "写入登记";
+        backfillTransaction.executeWithoutResult(status -> {
+            applyBdBackfill(attempt, plan, planner, actor, LocalDateTime.now(clock));
+            attempt.step = "提交事务";
+        });
+        return attempt.result(Status.UPDATED, "已回补");
+    }
+
+    private void applyBdBackfill(BdTssBackfillAttempt attempt, BdTssBackfillPlan.Update plan, BdTssBackfillPlan planner,
+                                 Actor actor, LocalDateTime now) {
         var current = plan.current();
         var entry = plan.entry();
         var selection = plan.selection();
@@ -219,12 +251,15 @@ public class ReplayDatabaseComparisonService {
             throw new ReplayDatabaseComparisonVersionConflictException();
         }
         if (!selection.fields().equals(current.fields())) {
+            attempt.step = "写入比对字段";
             dao.replaceFields(current.id(), selection.fields(), now);
         }
+        attempt.step = "保存 TSS 配置";
         var updated = dao.findByIdIncludingDeleted(current.id());
         var nativeProjection = ReplayDatabaseComparisonConfigScriptGenerator.nativeTssProjection(
                 planner.withLegacyKeyOrder(updated), selection.customSql() == null ? plan.whereSql() : null);
         dao.saveBdTssProjection(current.id(), current.version() + 1, nativeProjection, plan.desired(), entry.partitionNum());
+        attempt.step = "写入审计";
         writeAudit(current.id(), current.schemaName(), current.tableName(), ReplayDbCompareAuditOperation.UPDATE,
                 current.version() + 1, "bd回补", actor, now, plan.details());
     }
@@ -323,6 +358,8 @@ public class ReplayDatabaseComparisonService {
         this.scopeCompiler = scopeCompiler;
         this.transactionTemplate = new TransactionTemplate(
                 new DataSourceTransactionManager(diiResultJdbcTemplate.getDataSource()));
+        this.backfillTransaction = new TransactionTemplate(this.transactionTemplate.getTransactionManager());
+        this.backfillTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.clock = clock;
     }
 

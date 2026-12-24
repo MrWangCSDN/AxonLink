@@ -2,6 +2,7 @@ package com.axonlink.ai.replay.dbcompare.service;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
 import com.axonlink.ai.replay.dbcompare.ReplayDbCompareSampleLimitMigrationFixture;
+import com.axonlink.ai.replay.dbcompare.dto.BdTssBackfillResult;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseColumnOption;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseMetadataSnapshot;
 import com.axonlink.ai.replay.dbcompare.dto.ReplayBaseValidatedTable;
@@ -442,6 +443,12 @@ class ReplayDatabaseComparisonServiceTest {
                 new ReplayDatabaseComparisonAuditDiff(), jdbc, CLOCK);
     }
 
+    private BdTssBackfillResult backfill(List<BdTssBackfillScript.Entry> entries, ReplayIssueOperator actor) {
+        var rows = java.util.stream.IntStream.range(0, entries.size())
+                .mapToObj(i -> new BdTssBackfillScript.Row(i + 2, entries.get(i))).toList();
+        return service.backfillBd(rows, actor);
+    }
+
     private BdTssBackfillScript.Entry bdEntry(ReplayDbCompareRegistration row, String name) {
         var projection = ReplayDatabaseComparisonConfigScriptGenerator.tssProjection(row, null);
         var fields = projection.fields().stream().map(f -> new BdTssBackfillScript.Field(
@@ -471,7 +478,7 @@ class ReplayDatabaseComparisonServiceTest {
         var wrongCase = new BdTssBackfillScript.Entry(source.toUpperCase(java.util.Locale.ROOT),
                 first.comparisonCode().toUpperCase(java.util.Locale.ROOT), "错误匹配", 1, 100, 64,
                 old.origSql(), old.destSql(), old.fields());
-        var result = service.backfillBd(List.of(noop, changed, wrongSource, wrongCase), editor);
+        var result = backfill(List.of(noop, changed, wrongSource, wrongCase), editor);
         assertEquals(1, result.updated());
         assertEquals(1, result.unchanged());
         assertEquals(2, result.skipped());
@@ -488,12 +495,78 @@ class ReplayDatabaseComparisonServiceTest {
         assertEquals(next.id(), event.registrationId());
         assertTrue(service.auditDetails(event.id()).stream().anyMatch(d -> d.fieldCode().equals("bdField")
                 && d.beforeValue() != null && d.afterValue() != null && d.afterValue().contains("新备注")));
-        assertEquals(1, service.backfillBd(List.of(changed), editor).unchanged());
+        assertEquals(1, backfill(List.of(changed), editor).unchanged());
         assertEquals(updated, dao.findByIdIncludingDeleted(next.id()));
         assertEquals(1, dao.searchAuditEvents(ReplayDbCompareAuditQuery.empty(0, 50)).items().stream()
                 .filter(e -> "bd回补".equals(e.reason())).count());
         service.delete(next.id(), new ReplayDbCompareDeleteRequest(updated.version(), "删除登记"), creator);
-        assertEquals(1, service.backfillBd(List.of(changed), editor).skipped());
+        assertEquals(1, backfill(List.of(changed), editor).skipped());
+    }
+
+    @Test void bdBackfillSkipsMalformedAndDuplicateLinesBeforeWritingAndKeepsScriptOrder() throws Exception {
+        var actor = new ReplayIssueOperator("creator", "创建人");
+        var a = service.create(save("a_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var b = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        String duplicate = "SELECT '" + java.util.Base64.getEncoder().encodeToString(
+                mapper.writeValueAsBytes(bdEntry(a, "重复"))) + "' AS bd_tss_config;\n";
+        String good = "SELECT '" + java.util.Base64.getEncoder().encodeToString(
+                mapper.writeValueAsBytes(bdEntry(b, "保留"))) + "' AS bd_tss_config;\n";
+        String file = "-- BD TSS BACKFILL V1\n" + duplicate + "\nDELETE FROM a_test;\n" + good + duplicate;
+        var rows = BdTssBackfillScript.read(new org.springframework.mock.web.MockMultipartFile(
+                "file", file.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        var result = service.backfillBd(rows, actor);
+        assertEquals(3, result.failed());
+        assertEquals(1, result.updated());
+        assertEquals(0, result.skipped());
+        assertEquals(0, result.unchanged());
+        assertEquals(List.of(2, 4, 5, 6), result.items().stream().map(BdTssBackfillResult.Item::lineNumber).toList());
+        assertEquals(List.of("FAILED", "FAILED", "UPDATED", "FAILED"),
+                result.items().stream().map(i -> i.status().name()).toList());
+        assertEquals("a_test", result.items().get(0).comparisonCode());
+        assertTrue(result.items().get(0).message().contains("重复"));
+        assertTrue(result.items().get(1).message().contains("格式"));
+        assertEquals(a, dao.findByIdIncludingDeleted(a.id()));
+        assertEquals("保留", dao.findByIdIncludingDeleted(b.id()).configurationName());
+        assertEquals(1, service.backfillBd(rows, actor).unchanged());
+    }
+
+    @Test void bdBackfillRollsBackTheAuditHeaderAndFieldsIfAuditDetailsFailAndHidesDriverText() {
+        var actor = new ReplayIssueOperator("creator", "创建人");
+        var a = service.create(save("a_test", "存款组", "101", List.of("acct_no", "status"), null), actor);
+        var b = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var before = bdEntry(a, "不应写入");
+        var changed = new BdTssBackfillScript.Entry(a.sourceTableName(), a.comparisonCode(), before.configurationName(),
+                1, 100, 64, before.origSql(), before.destSql(), List.of(before.fields().get(0)));
+        doThrow(new org.springframework.dao.DataIntegrityViolationException("sensitive SQL before_value",
+                        new java.sql.SQLException("driver secret", "23000", 1062)))
+                .doCallRealMethod().when(dao).insertAuditDetails(org.mockito.ArgumentMatchers.anyLong(), any(), any());
+        var result = backfill(List.of(changed, bdEntry(b, "成功")), actor);
+        assertEquals(1, result.updated());
+        assertEquals(1, result.failed());
+        assertFalse(result.items().get(0).message().contains("sensitive"));
+        assertFalse(result.items().get(0).message().contains("driver secret"));
+        assertTrue(result.items().get(0).message().contains("写入审计"));
+        assertTrue(result.items().get(0).message().contains("SQLSTATE 23000"));
+        assertEquals(a, dao.findByIdIncludingDeleted(a.id()));
+        assertEquals("成功", dao.findByIdIncludingDeleted(b.id()).configurationName());
+        assertEquals(List.of(b.id()), jdbc.queryForList(
+                "SELECT registration_id FROM dii_replay_db_compare_audit_event WHERE reason='bd回补'", Long.class));
+        assertEquals(1, backfill(List.of(changed), actor).updated());
+    }
+
+    @Test void unreadableStoredRegistrationDoesNotBlockIndependentRowsOrExposePayloads() {
+        var actor = new ReplayIssueOperator("creator", "创建人");
+        var a = service.create(save("a_test", "存款组", "101", List.of("acct_no"), null), actor);
+        var b = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), actor);
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET bd_tss_overrides=? WHERE id=?",
+                "private broken settings", a.id());
+        var result = backfill(List.of(bdEntry(a, "损坏"), bdEntry(b, "仍可更新")), actor);
+        assertEquals(1, result.failed());
+        assertEquals(1, result.updated());
+        assertTrue(result.items().get(0).message().contains("读取登记"));
+        assertFalse(result.items().get(0).message().contains("private"));
+        assertEquals("仍可更新", dao.findByIdIncludingDeleted(b.id()).configurationName());
     }
 
     @Test void bdBackfillNeverSelectsAnIdenticalTableInAnotherSchema() {
@@ -503,38 +576,50 @@ class ReplayDatabaseComparisonServiceTest {
         jdbc.update("UPDATE dii_replay_db_compare_registration SET schema_name=?, table_name=?, source_table_name=? WHERE id=?",
                 "foreign_schema", local.comparisonCode(), local.sourceTableName(), foreign.id());
         var requested = bdEntry(local, "新配置名");
-        assertEquals(1, service.backfillBd(List.of(requested), actor).updated());
+        assertEquals(1, backfill(List.of(requested), actor).updated());
         var changed = dao.findByIdIncludingDeleted(local.id());
         assertEquals("新配置名", changed.configurationName());
         assertEquals(foreign.version(), dao.findByIdIncludingDeleted(foreign.id()).version());
         service.delete(local.id(), new ReplayDbCompareDeleteRequest(changed.version(), "删除"), actor);
-        assertEquals(1, service.backfillBd(List.of(requested), actor).skipped());
+        assertEquals(1, backfill(List.of(requested), actor).skipped());
         assertEquals(foreign.version(), dao.findByIdIncludingDeleted(foreign.id()).version());
     }
 
-    @Test void bdBackfillRejectsInvalidAndUnauthorizedChangesAndRollsBackWriteConflicts() {
+    @Test void bdBackfillIsolatesInvalidAndUnauthorizedChangesAndRollsBackOnlyTheConflictingWrite() {
         var user = new ReplayIssueOperator("creator", "创建人");
         var a = service.create(save("a_test", "存款组", "101", List.of("acct_no"), null), user);
-        var b = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), user);
+        var b = service.create(save("b_test", "存款组", "101", List.of("acct_no", "status"), null), user);
+        var c = service.create(save("c_test", "存款组", "101", List.of("acct_no"), null), user);
         var first = bdEntry(a, "新名称");
         var second = bdEntry(b, "新名称");
+        var last = bdEntry(c, "新名称");
         var invalid = new BdTssBackfillScript.Entry(b.sourceTableName(), b.comparisonCode(), second.configurationName(),
                 1, 100, 64, "DELETE FROM b_test", second.destSql(), second.fields());
-        assertThrows(IllegalArgumentException.class, () -> service.backfillBd(List.of(first, invalid), user));
+        var result = backfill(List.of(first, invalid, last), user);
+        assertEquals(List.of("UPDATED", "FAILED", "UPDATED"), result.items().stream().map(i -> i.status().name()).toList());
+        assertTrue(result.items().get(1).message().contains("源库 SQL"));
+        assertEquals(2, result.updated());
         assertThrows(IllegalArgumentException.class, () -> BdTssBackfillPlan.query(
                 "(select acct_no from b_test;) orig", "", "", null, null));
         var unauthorized = new BdTssBackfillScript.Entry(b.sourceTableName(), b.comparisonCode(), second.configurationName(),
                 2, 100, 64, second.origSql(), second.destSql(), second.fields());
-        assertThrows(ReplayDatabaseComparisonPartitionForbiddenException.class,
-                () -> service.backfillBd(List.of(first, unauthorized), user));
+        var retried = backfill(List.of(first, unauthorized, last), user);
+        assertEquals(2, retried.unchanged());
+        assertTrue(retried.items().get(1).message().contains("无权"));
+        assertTrue(retried.items().get(1).message().contains("读取分区数"));
+        assertFalse(retried.items().get(1).message().contains("样本数"));
         doThrow(new ReplayDatabaseComparisonVersionConflictException()).when(dao).saveBdTssProjection(
                 org.mockito.ArgumentMatchers.eq(b.id().longValue()), org.mockito.ArgumentMatchers.anyLong(), any(), any(), any());
-        assertThrows(ReplayDatabaseComparisonVersionConflictException.class,
-                () -> service.backfillBd(List.of(first, second), user));
-        assertEquals(a.version(), dao.findByIdIncludingDeleted(a.id()).version());
-        assertEquals(b.version(), dao.findByIdIncludingDeleted(b.id()).version());
-        assertTrue(dao.searchAuditEvents(ReplayDbCompareAuditQuery.empty(0, 50)).items().stream()
-                .noneMatch(e -> "bd回补".equals(e.reason())));
+        var changeFields = new BdTssBackfillScript.Entry(b.sourceTableName(), b.comparisonCode(), "中间项修改",
+                1, 100, 64, second.origSql(), second.destSql(), List.of(second.fields().get(0)));
+        var conflict = backfill(List.of(bdEntry(a, "再修改"), changeFields, bdEntry(c, "再修改")), user);
+        assertEquals(2, conflict.updated());
+        assertTrue(conflict.items().get(1).message().contains("刷新"));
+        assertEquals(a.version() + 2, dao.findByIdIncludingDeleted(a.id()).version());
+        assertEquals(b, dao.findByIdIncludingDeleted(b.id()));
+        assertEquals(c.version() + 2, dao.findByIdIncludingDeleted(c.id()).version());
+        assertEquals(4, dao.searchAuditEvents(ReplayDbCompareAuditQuery.empty(0, 50)).items().stream()
+                .filter(e -> "bd回补".equals(e.reason())).count());
     }
 
     @Test void bdBackfillKeepsLegacyNativePartitionOnNoopAndEnforcesRightsForNewEffectivePartition() throws Exception {
@@ -550,18 +635,18 @@ class ReplayDatabaseComparisonServiceTest {
         var paddedEntry = new BdTssBackfillScript.Entry(legacy.sourceTableName(), legacy.comparisonCode(), legacy.configurationName(),
                 1, 100, 64, legacy.origSql(), legacy.destSql(), padded);
         var editor = new ReplayIssueOperator("editor", "编辑人");
-        assertEquals(1, service.backfillBd(List.of(paddedEntry), editor).unchanged());
+        assertEquals(1, backfill(List.of(paddedEntry), editor).unchanged());
         assertEquals(8, dao.findByIdIncludingDeleted(row.id()).partitionNum());
         var desired = new BdTssBackfillScript.Entry(legacy.sourceTableName(), legacy.comparisonCode(), legacy.configurationName(),
                 8, 100, 64, legacy.origSql(), legacy.destSql(), legacy.fields());
-        assertThrows(ReplayDatabaseComparisonPartitionForbiddenException.class, () -> service.backfillBd(List.of(desired), editor));
-        assertEquals(1, service.backfillBd(List.of(desired), actor).updated());
-        assertEquals(1, service.backfillBd(List.of(desired), editor).unchanged());
+        assertEquals("FAILED", backfill(List.of(desired), editor).items().get(0).status().name());
+        assertEquals(1, backfill(List.of(desired), actor).updated());
+        assertEquals(1, backfill(List.of(desired), editor).unchanged());
         assertEquals(8, bdEntry(dao.findByIdIncludingDeleted(row.id()), row.configurationName()).partitionNum());
     }
 
     @Test
-    void bdBackfillIdentifiesTheInvalidSideAndDoesNotCommitEarlierChanges() {
+    void bdBackfillIdentifiesTheInvalidSideAndCommitsEarlierChanges() {
         var actor = new ReplayIssueOperator("creator", "创建人");
         var first = service.create(save("a_test", "存款组", "101", List.of("acct_no"), null), actor);
         var second = service.create(save("b_test", "存款组", "101", List.of("acct_no"), null), actor);
@@ -569,13 +654,14 @@ class ReplayDatabaseComparisonServiceTest {
         String outerFilter = "(select result_q.acct_no from (select acct_no from b_test) result_q where acct_no > 0) dest";
         var unsafe = new BdTssBackfillScript.Entry("b_test", "b_test", second.configurationName(),
                 1, 100, 64, baseline.origSql(), outerFilter, baseline.fields());
-        var error = assertThrows(IllegalArgumentException.class,
-                () -> service.backfillBd(List.of(bdEntry(first, "新名称"), unsafe), actor));
-        assertTrue(error.getMessage().contains("b_test") && error.getMessage().contains("目标库 SQL"));
-        assertTrue(error.getMessage().contains("result_q") && error.getMessage().contains("外层"));
-        assertEquals(first.version(), dao.findByIdIncludingDeleted(first.id()).version());
+        var result = backfill(List.of(bdEntry(first, "新名称"), unsafe), actor);
+        var error = result.items().get(1);
+        assertEquals("b_test", error.comparisonCode());
+        assertTrue(error.message().contains("目标库 SQL"));
+        assertTrue(error.message().contains("result_q") && error.message().contains("外层"));
+        assertEquals(first.version() + 1, dao.findByIdIncludingDeleted(first.id()).version());
         assertEquals(second.version(), dao.findByIdIncludingDeleted(second.id()).version());
-        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event WHERE reason='bd回补'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_db_compare_audit_event WHERE reason='bd回补'", Integer.class));
     }
 
     static java.util.stream.Stream<Arguments> bdCustomRegistrationQueries() {
@@ -587,6 +673,8 @@ class ReplayDatabaseComparisonServiceTest {
         return java.util.stream.Stream.of(
                 Arguments.of("select acct_no from acct_master where acct_no > 0", "select acct_no from acct_master where acct_no > 5", false),
                 Arguments.of("select acct_no from acct_master where deal_ind = '1'", "select acct_no from acct_master where deal_ind = '2'", true),
+                Arguments.of("select tmp.acct_no from (select acct_no, row_number() over (partition by acct_no order by status desc) as seq from acct_master) tmp where seq=1",
+                        "select tmp.acct_no from (select acct_no, row_number() over (partition by acct_no order by status asc) as seq from acct_master) tmp where tmp.seq=1", true),
                 Arguments.of(dates, dates.replace("90 days", "91 days"), false),
                 Arguments.of(grouped, grouped.replace("count(*)=1", "count(1)>=2"), false));
     }
@@ -610,13 +698,13 @@ class ReplayDatabaseComparisonServiceTest {
         String shell = wrapped ? "(select result_q.\"acct_no\" as \"acct_no\" from (\n%s\n) result_q)" : "(%s)";
         var changed = new BdTssBackfillScript.Entry(baseline.sourceTableName(), baseline.comparisonCode(), baseline.configurationName(),
                 1, 100, 64, shell.formatted(source) + " orig", shell.formatted(target) + " dest", baseline.fields());
-        assertEquals(1, service.backfillBd(List.of(changed), creator).updated());
+        assertEquals(1, backfill(List.of(changed), creator).updated());
         var updated = dao.findByIdIncludingDeleted(row.id());
         assertEquals("acct_master", updated.customSql().targetTableName());
         assertEquals(sourceSql, updated.customSql().sql());
         assertEquals(targetSql, updated.customSql().targetSql());
         assertEquals(changed, bdEntry(updated, updated.configurationName()));
-        assertEquals(1, service.backfillBd(List.of(changed), creator).unchanged());
+        assertEquals(1, backfill(List.of(changed), creator).unchanged());
     }
 
     @Test void personnelListOverridesLegacyRegistrationValues() {
