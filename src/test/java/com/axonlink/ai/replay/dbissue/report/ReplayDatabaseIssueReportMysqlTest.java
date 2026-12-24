@@ -1,5 +1,6 @@
 package com.axonlink.ai.replay.dbissue.report;
 
+import com.axonlink.ai.replay.dbcompare.ReplayDbCompareMultiConfigurationFixture;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.core.io.ClassPathResource;
@@ -9,6 +10,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -35,6 +37,7 @@ class ReplayDatabaseIssueReportMysqlTest {
                     new ClassPathResource("db/daoindex/V82__replay_database_table_person.sql"),
                     new ClassPathResource("db/daoindex/V89__replay_database_issue_registration_version.sql"))
                     .execute(source);
+            ReplayDbCompareMultiConfigurationFixture.install(jdbc);
             jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN defect_repair_date VARCHAR(32) NOT NULL DEFAULT ''");
             jdbc.update("INSERT INTO dii_replay_database_issue_batch(batch_no,batch_date,imported_at,input_rows,created_rows,updated_rows,auto_repaired_rows) VALUES "
                     + "('DB20261028-01','2026-10-28','2026-10-29 23:00:00',0,0,0,0),"
@@ -68,7 +71,7 @@ class ReplayDatabaseIssueReportMysqlTest {
                 assertEquals(List.of(1L, 2L), previousIds.stream().sorted().toList());
                 assertEquals(List.of(1L, 2L), selectedIds.stream().sorted().toList());
                 // Both streaming result sets must be consumed and closed before this query.
-                assertEquals(2L, dao.configuredFieldCounts(List.of("a")).get("a"));
+                assertEquals(Set.of("id", "amount"), dao.configurations(null, List.of("a")).get("a").fields());
                 return null;
             });
             var service = new ReplayDatabaseIssueReportService(dao);
@@ -94,6 +97,7 @@ class ReplayDatabaseIssueReportMysqlTest {
 
             new ResourceDatabasePopulator(new ClassPathResource("db/daoindex/V63__dii_replay_database_comparison_versions.sql"))
                     .execute(source);
+            ReplayDbCompareMultiConfigurationFixture.install(jdbc);
             jdbc.update("INSERT INTO dii_replay_db_compare_version(id,version_no,configuration_hash,table_count,field_count,generated_by,generated_name,generated_at) "
                     + "VALUES(10,'20261027-141302',REPEAT('a',64),2,4,'test','test',CURRENT_TIMESTAMP)");
             jdbc.update("INSERT INTO dii_replay_db_compare_version_table(id,version_id,source_registration_id,source_registration_version,schema_name,table_name,domain_name,registered_date) "

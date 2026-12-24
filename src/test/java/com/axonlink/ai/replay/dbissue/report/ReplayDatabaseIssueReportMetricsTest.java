@@ -1,6 +1,7 @@
 package com.axonlink.ai.replay.dbissue.report;
 
 import com.axonlink.ai.replay.ReplayIssueTestFixtures;
+import com.axonlink.ai.replay.dbcompare.ReplayDbCompareMultiConfigurationFixture;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ClassPathResource;
@@ -29,6 +30,7 @@ class ReplayDatabaseIssueReportMetricsTest {
                 new ClassPathResource("db/daoindex/V82__replay_database_table_person.sql"),
                 new ClassPathResource("db/daoindex/V89__replay_database_issue_registration_version.sql"))
                 .execute(jdbc.getDataSource());
+        ReplayDbCompareMultiConfigurationFixture.install(jdbc);
         jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN defect_repair_date VARCHAR(32) DEFAULT ''");
         service = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc));
     }
@@ -277,6 +279,7 @@ class ReplayDatabaseIssueReportMetricsTest {
         history(3, PREVIOUS, "not-json", true);
         new ResourceDatabasePopulator(new ClassPathResource("db/daoindex/V63__dii_replay_database_comparison_versions.sql"))
                 .execute(jdbc.getDataSource());
+        ReplayDbCompareMultiConfigurationFixture.install(jdbc);
         jdbc.update("INSERT INTO dii_replay_db_compare_version(id,version_no,configuration_hash,table_count,field_count,generated_by,generated_name,generated_at) VALUES(10,'v-selected',REPEAT('a',64),1,3,'test','test',CURRENT_TIMESTAMP)");
         jdbc.update("INSERT INTO dii_replay_db_compare_version_table(id,version_id,source_registration_id,source_registration_version,schema_name,table_name,domain_name,registered_date) VALUES(10,10,1,0,'base','a','所选版本领域',CURRENT_DATE)");
         for (int index = 0; index < 3; index++) jdbc.update("INSERT INTO dii_replay_db_compare_version_field(version_table_id,column_name,ordinal_position,primary_key,comparison_order) VALUES(10,?,?,0,?)", "f" + index, index, index);

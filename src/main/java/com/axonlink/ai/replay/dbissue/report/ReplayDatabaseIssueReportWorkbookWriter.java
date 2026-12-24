@@ -38,14 +38,19 @@ public class ReplayDatabaseIssueReportWorkbookWriter {
             String previousBatch = report.previousBatchNo() == null ? "无上一日期批次，上一批遗留问题总数为0"
                     : "上一日期批次 " + report.previousBatchNo();
             String description = "统计批次 " + batch + "。" + previousBatch + "。" + registration
-                    + "。主键相同、字段不同按批次表明细原始数量逐表汇总。";
+                    + "。同表不同下标合并计表，字段去重，问题数和记录数按配置累加。";
             if (!report.tableMetricsComplete()) description += " 旧格式缺少完整表明细，部分表级指标不可还原（—），详见统计口径。";
             text(metadata, 0, description, styles.note);
             sheet.addMergedRegion(new CellRangeAddress(1, 1, 0, headers.size() - 1));
             var header = sheet.createRow(2); header.setHeightInPoints(42);
             for (int index = 0; index < headers.size(); index++) {
                 text(header, index, headers.get(index), index < 10 ? styles.purpleHeader : styles.yellowHeader);
-                sheet.setColumnWidth(index, (index == 0 ? 13 : index == 1 || index == 2 ? 21 : index == 5 ? 21 : 16) * 256);
+                int width = switch (index) {
+                    case 0 -> 13;
+                    case 1, 2, 5, 8, 11 -> 21;
+                    default -> 16;
+                };
+                sheet.setColumnWidth(index, width * 256);
             }
             int rowIndex = 3;
             for (var row : report.rows()) writeRow(sheet.createRow(rowIndex++), row, report, styles, false);
@@ -119,6 +124,9 @@ public class ReplayDatabaseIssueReportWorkbookWriter {
             row.setHeightInPoints(Math.max(44, ((note.length() + 49) / 50) * 16)); index++;
         }
         sheet.createFreezePane(0, 1);
+        sheet.setFitToPage(true);
+        sheet.getPrintSetup().setFitWidth((short) 1);
+        sheet.getPrintSetup().setFitHeight((short) 0);
     }
 
     private static void text(org.apache.poi.ss.usermodel.Row row, int index, String value, CellStyle style) {

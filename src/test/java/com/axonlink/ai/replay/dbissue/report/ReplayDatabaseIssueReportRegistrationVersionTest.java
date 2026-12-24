@@ -9,6 +9,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 import java.io.ByteArrayInputStream;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -42,20 +43,116 @@ class ReplayDatabaseIssueReportRegistrationVersionTest {
     }
 
     @Test
-    void samePhysicalTableConfigurationsKeepSeparateFieldTotalsAndDifferences() {
+    void overlappingConfigurationsCountTheFieldUnionButAddProblemsAndDifferenceVolumes() {
         snapshotTable(104, 10, "base", "a_1", 2);
-        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='a',configuration_name='条件配置' WHERE table_name IN ('a','a_1')");
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='A' WHERE table_name='a_1'");
+        jdbc.update("UPDATE dii_replay_db_compare_version_field SET column_name=CASE WHEN column_name='f0' THEN 'F0' ELSE 'f3' END WHERE version_table_id=104");
         facts(BATCH, 10L, List.of("a", "a_1"));
         for (String code : List.of("a", "a_1")) {
             jdbc.update("INSERT INTO dii_replay_database_issue(issue_id,table_name,domain_name,issue_level,field_name,difference_count,batch_no,batch_date,issue_status,issue_type,data_snapshot) "
                     + "VALUES (?,?,'旧领域','字段级','f0',100,?,'2026-10-28','打开','',?)", code + "-f0", code, BATCH, "{\"differenceCount\":100}");
         }
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_type='修改代码',field_name='F0' WHERE issue_id='a_1-f0'");
+        jdbc.update("""
+                INSERT INTO dii_replay_database_issue_batch(batch_no,batch_date,imported_at,input_rows,created_rows,updated_rows,auto_repaired_rows)
+                VALUES ('DB20261027-1','2026-10-27',CURRENT_TIMESTAMP,2,2,0,0)
+                """);
+        jdbc.update("""
+                INSERT INTO dii_replay_database_issue_history(issue_id,batch_no,operation_type,operation_at,import_event,after_snapshot,incoming_snapshot)
+                SELECT id,'DB20261027-1','导入',CURRENT_TIMESTAMP,1,'{}',data_snapshot
+                FROM dii_replay_database_issue WHERE issue_level='字段级'
+                """);
+        var total = service.build(BATCH).total();
+        assertEquals(1, total.comparedTableCount());
+        assertEquals(4L, total.fieldCount()); // {f0, f1, f2} union {F0, f3}
+        assertEquals(3L, total.identicalFieldCount());
+        assertEquals(0, total.identicalTableCount());
+        assertEquals(2, total.issueCount());
+        assertEquals(2, total.previousUnrepairedIssueCount());
+        assertEquals(1, total.unprocessedCount());
+        assertEquals(1L, total.typeCounts().get("修改代码"));
+        assertEquals(200, total.fieldDifferenceCount());
+        assertEquals(40, total.total528());
+    }
+
+    @Test
+    void sourceAndFieldUnionsSpanMultipleRegistrationQueryBatches() {
+        var codes = new ArrayList<String>();
+        for (int i = 1; i <= 205; i++) {
+            codes.add("a_" + i);
+            snapshotTable(200 + i, 10, "base", "a_" + i, 2);
+        }
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='a' WHERE id>200");
+        jdbc.update("UPDATE dii_replay_db_compare_version_field SET column_name='extra' WHERE version_table_id=405 AND column_name='f1'");
+        facts(BATCH, 10L, codes);
+
+        var total = service.build(BATCH).total();
+
+        assertEquals(1, total.comparedTableCount());
+        assertEquals(1, total.identicalTableCount());
+        assertEquals(3L, total.fieldCount());
+        assertEquals(3L, total.identicalFieldCount());
+        assertEquals(4100L, total.total528());
+    }
+
+    @Test
+    void onlyParticipatingAliasesContributeAndAllMustBeConsistent() {
+        snapshotTable(104, 10, "base", "a_2", 1);
+        snapshotTable(105, 10, "base", "a_12", 2);
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='a' WHERE id IN (104,105)");
+        facts(BATCH, 10L, List.of("a_2", "a_12"));
+        var consistent = service.build(BATCH).total();
+        assertEquals(1, consistent.comparedTableCount());
+        assertEquals(1, consistent.identicalTableCount());
+        assertEquals(2L, consistent.fieldCount(), "未执行的基础配置 a 不能贡献 f2");
+        assertEquals(2L, consistent.identicalFieldCount());
+
+        jdbc.update("UPDATE dii_replay_database_issue SET data_snapshot=? WHERE issue_id='a_12'",
+                "{\"differenceCount\":3,\"only528Count\":3,\"total528\":23,\"totalCcbs\":20}");
+        var differing = service.build(BATCH).total();
+        assertEquals(0, differing.identicalTableCount());
+        assertEquals(2L, differing.identicalFieldCount());
+        assertEquals(3, differing.only528Count());
+        assertEquals(43, differing.total528());
+        assertEquals(1, differing.issueCount());
+
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='不参与比对' WHERE issue_id='a_12'");
+        var remaining = service.build(BATCH).total();
+        assertEquals(1, remaining.identicalTableCount());
+        assertEquals(1L, remaining.fieldCount());
+        assertEquals(0, remaining.issueCount());
+    }
+
+    @Test
+    void sameSpellingInAnotherSchemaOrDomainAndRealNumericSuffixesStaySeparate() {
+        snapshotTable(104, 10, "base", "a_1", 1);
+        snapshotTable(105, 10, "archive", "a_2", 1);
+        snapshotTable(106, 10, "base", "a_3", 1);
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='a_1' WHERE id=104");
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET source_table_name='a' WHERE id IN (105,106)");
+        jdbc.update("UPDATE dii_replay_db_compare_version_table SET domain_name='贷款组' WHERE id=106");
+        facts(BATCH, 10L, List.of("a", "a_1", "a_2", "a_3"));
         var report = service.build(BATCH);
-        assertEquals(2, report.total().comparedTableCount());
-        assertEquals(5L, report.total().fieldCount());
+        assertEquals(3, row(report, "公共组").comparedTableCount());
+        assertEquals(5L, row(report, "公共组").fieldCount());
+        assertEquals(1, row(report, "贷款组").comparedTableCount());
+        assertEquals(4, report.total().comparedTableCount());
+        assertEquals(6L, report.total().fieldCount());
+    }
+
+    @Test
+    void unboundBatchUsesUniqueActiveSourceAndItsPersonnelWithoutGuessingFromTheSuffix() {
+        currentTable(1, "a", 2);
+        currentTable(2, "a_1", 3);
+        jdbc.update("UPDATE dii_replay_db_compare_registration SET source_table_name='a' WHERE id=2");
+        jdbc.update("DELETE FROM dii_replay_database_table_person WHERE table_name='a_1'");
+        facts(BATCH, null, List.of("a", "a_1"));
+        var report = service.build(BATCH);
+        assertEquals(1, report.total().comparedTableCount());
+        assertEquals(3L, row(report, "当前领域").fieldCount());
+        assertEquals(40L, row(report, "当前领域").total528());
+        assertEquals(1L, report.total().identicalTableCount());
         assertEquals(3L, report.total().identicalFieldCount());
-        assertEquals(2, report.total().issueCount());
-        assertEquals(200, report.total().fieldDifferenceCount());
     }
 
     @Test

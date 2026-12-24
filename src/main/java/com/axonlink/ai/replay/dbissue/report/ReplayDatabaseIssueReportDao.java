@@ -8,15 +8,17 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Locale;
-import java.sql.ResultSet;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -59,37 +61,16 @@ public class ReplayDatabaseIssueReportDao {
         return jdbc.queryForObject("SELECT COUNT(*) FROM dii_replay_database_issue_batch WHERE batch_no=?", Long.class, batchNo) > 0;
     }
 
-    record VersionTable(String domain, long fieldCount, long matchingTables) {}
+    record RegistrationVersion(long id, String versionNo) {}
 
-    record RegistrationSnapshot(String versionNo, Map<String, VersionTable> tables) {
-        VersionTable table(String tableName) {
-            VersionTable table = tables.get(tableName);
-            if (table == null) throw new IllegalArgumentException("登记版本 " + versionNo + " 缺少表 " + tableName);
-            if (table.matchingTables() != 1) {
-                throw new IllegalArgumentException("登记版本 " + versionNo + " 存在同名多份表配置 " + tableName);
-            }
-            return table;
-        }
-    }
-
-    RegistrationSnapshot registrationSnapshot(String batchNo) {
+    RegistrationVersion registrationVersion(String batchNo) {
         List<Long> bindings = jdbc.query("SELECT registration_version_id FROM dii_replay_database_issue_batch WHERE batch_no=?",
                 (rs, index) -> rs.getObject("registration_version_id", Long.class), batchNo);
         if (bindings.isEmpty() || bindings.get(0) == null) return null;
         long versionId = bindings.get(0);
         List<String> versions = jdbc.queryForList("SELECT version_no FROM dii_replay_db_compare_version WHERE id=?", String.class, versionId);
         if (versions.isEmpty()) throw new IllegalArgumentException("批次 " + batchNo + " 关联的登记版本不存在，请核对历史版本绑定");
-        Map<String, VersionTable> tables = new HashMap<>();
-        jdbc.query("""
-                SELECT LOWER(t.table_name) AS table_name, MIN(t.domain_name) AS domain_name,
-                       COUNT(DISTINCT t.id) AS matching_tables, COUNT(f.id) AS field_count
-                FROM dii_replay_db_compare_version_table t
-                LEFT JOIN dii_replay_db_compare_version_field f ON f.version_table_id=t.id
-                WHERE t.version_id=?
-                GROUP BY LOWER(t.table_name)
-                """, (RowCallbackHandler) rs -> tables.put(rs.getString("table_name"),
-                new VersionTable(rs.getString("domain_name"), rs.getLong("field_count"), rs.getLong("matching_tables"))), versionId);
-        return new RegistrationSnapshot(versions.get(0), Map.copyOf(tables));
+        return new RegistrationVersion(versionId, versions.get(0));
     }
 
     List<String> currentIssueTypes() {
@@ -97,8 +78,8 @@ public class ReplayDatabaseIssueReportDao {
                 + "WHERE issue_status<>'不参与比对' AND issue_type IS NOT NULL AND TRIM(issue_type)<>'' ORDER BY TRIM(issue_type)", String.class);
     }
 
-    record ImportedIssue(long id, String tableName, String issueLevel, String issueType, String issueStatus, String domain,
-                         String rawSnapshot, String defectRepairDate) {}
+    record ImportedIssue(long id, String tableName, String fieldName, String issueLevel, String issueType, String issueStatus,
+                         String domain, String rawSnapshot, String defectRepairDate) {}
 
     void forEachImportedIssue(String batchNo, Consumer<ImportedIssue> consumer) {
         String sql = """
@@ -108,7 +89,7 @@ public class ReplayDatabaseIssueReportDao {
                     FROM dii_replay_database_issue_history
                     WHERE batch_no=? AND import_event=1
                 )
-                SELECT i.id, LOWER(i.table_name) AS table_name, i.issue_level, i.issue_type, i.issue_status,
+                SELECT i.id, LOWER(i.table_name) AS table_name, i.field_name, i.issue_level, i.issue_type, i.issue_status,
                        p.domain_name, i.defect_repair_date,
                        CASE WHEN h.issue_id IS NULL THEN i.data_snapshot ELSE h.incoming_snapshot END AS raw_snapshot
                 FROM dii_replay_database_issue i
@@ -126,23 +107,62 @@ public class ReplayDatabaseIssueReportDao {
             statement.setFetchSize(mysql ? Integer.MIN_VALUE : 200);
             return statement;
         }, (RowCallbackHandler) rs -> consumer.accept(new ImportedIssue(
-                rs.getLong("id"), rs.getString("table_name"), rs.getString("issue_level"),
+                rs.getLong("id"), rs.getString("table_name"), rs.getString("field_name"), rs.getString("issue_level"),
                 rs.getString("issue_type"), rs.getString("issue_status"), rs.getString("domain_name"), rs.getString("raw_snapshot"),
                 rs.getString("defect_repair_date"))));
     }
 
-    /** Missing keys and explicit null values both mean the field total cannot be established. */
-    Map<String, Long> configuredFieldCounts(Collection<String> tableNames) {
-        Map<String, Long> result = new HashMap<>();
-        List<String> tables = new ArrayList<>(tableNames);
-        for (int start = 0; start < tables.size(); start += 200) {
-            var batch = tables.subList(start, Math.min(tables.size(), start + 200));
-            String sql = "SELECT LOWER(r.table_name) AS table_name, COUNT(DISTINCT r.id) AS registrations, COUNT(f.id) AS fields "
-                    + "FROM dii_replay_db_compare_registration r LEFT JOIN dii_replay_db_compare_field f ON f.registration_id=r.id "
-                    + "WHERE r.deleted=0 AND LOWER(r.table_name) IN (" + String.join(",", Collections.nCopies(batch.size(), "?")) + ") "
-                    + "GROUP BY LOWER(r.table_name)";
-            jdbc.query(sql, (RowCallbackHandler) rs -> result.put(rs.getString("table_name"),
-                    rs.getLong("registrations") == 1 ? rs.getLong("fields") : null), batch.toArray());
+    record Configuration(long id, String schemaName, String sourceTable, String domain, Set<String> fields) {}
+
+    /** Resolve only participating codes. A real source table may itself end in a numeric suffix. */
+    Map<String, Configuration> configurations(RegistrationVersion version, Collection<String> codes) {
+        String query = version == null ? """
+                SELECT r.id, LOWER(r.table_name) AS code, LOWER(TRIM(r.schema_name)) AS schema_name,
+                       LOWER(COALESCE(NULLIF(TRIM(r.source_table_name), ''), r.table_name)) AS source_name,
+                       p.domain_name, LOWER(TRIM(f.column_name)) AS field_name
+                FROM dii_replay_db_compare_registration r
+                LEFT JOIN dii_replay_db_compare_field f ON f.registration_id=r.id
+                LEFT JOIN dii_replay_database_table_person p
+                    ON p.table_name=LOWER(COALESCE(NULLIF(TRIM(r.source_table_name), ''), r.table_name))
+                WHERE r.deleted=0 AND LOWER(r.table_name) IN (%s)
+                """ : """
+                SELECT t.id, LOWER(t.table_name) AS code, LOWER(TRIM(t.schema_name)) AS schema_name,
+                       LOWER(COALESCE(NULLIF(TRIM(t.source_table_name), ''), t.table_name)) AS source_name,
+                       t.domain_name, LOWER(TRIM(f.column_name)) AS field_name
+                FROM dii_replay_db_compare_version_table t
+                LEFT JOIN dii_replay_db_compare_version_field f ON f.version_table_id=t.id
+                WHERE t.version_id=? AND LOWER(t.table_name) IN (%s)
+                """;
+        Map<String, Configuration> result = new HashMap<>();
+        List<String> names = new ArrayList<>(codes);
+        for (int start = 0; start < names.size(); start += 200) {
+            var batch = names.subList(start, Math.min(names.size(), start + 200));
+            List<Object> args = new ArrayList<>();
+            if (version != null) args.add(version.id());
+            args.addAll(batch);
+            jdbc.query(query.formatted(String.join(",", Collections.nCopies(batch.size(), "?"))), (RowCallbackHandler) rs -> {
+                String code = rs.getString("code");
+                long id = rs.getLong("id");
+                if (!result.containsKey(code)) {
+                    result.put(code, new Configuration(id, rs.getString("schema_name"), rs.getString("source_name"),
+                            rs.getString("domain_name"), new HashSet<>()));
+                }
+                Configuration config = result.get(code);
+                if (config == null) return;
+                if (config.id() != id) {
+                    if (version != null) throw new IllegalArgumentException("登记版本 " + version.versionNo() + " 存在同名多份表配置 " + code);
+                    // Ambiguous active registrations have an unknown field count, just like missing ones.
+                    result.put(code, null);
+                    return;
+                }
+                String field = rs.getString("field_name");
+                if (field != null) config.fields().add(field);
+            }, args.toArray());
+        }
+        if (version != null) {
+            for (String code : codes) {
+                if (!result.containsKey(code)) throw new IllegalArgumentException("登记版本 " + version.versionNo() + " 缺少表 " + code);
+            }
         }
         return result;
     }

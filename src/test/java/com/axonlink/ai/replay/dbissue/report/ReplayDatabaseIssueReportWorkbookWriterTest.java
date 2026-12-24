@@ -78,6 +78,8 @@ class ReplayDatabaseIssueReportWorkbookWriterTest {
             assertEquals(note, sheet.getRow(4).getCell(1).getStringCellValue());
             assertTrue(sheet.getRow(4).getCell(1).getCellStyle().getWrapText());
             assertTrue(sheet.getRow(4).getHeightInPoints() >= 64);
+            assertTrue(sheet.getFitToPage(), "统计项和口径说明应在同一页宽内打印");
+            assertEquals(1, sheet.getPrintSetup().getFitWidth());
         }
     }
 

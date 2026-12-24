@@ -71,7 +71,7 @@ class ReplayDatabaseIssueActualBdRoundTripTest {
     }
 
     @Test
-    void actualBdWorkbookImportsIndependentCodesAndReportsFourFieldsTwoIdenticalAndCodeScopedCarryover() throws Exception {
+    void actualBdWorkbookMergesTableAndFieldsButKeepsIndependentIssuesAndCarryover() throws Exception {
         byte[] bytes = resource("actual-bd-export.xlsx");
         assertEquals(context.path("sha256").path(context.path("excel").asText()).asText(),
                 HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
@@ -101,9 +101,10 @@ class ReplayDatabaseIssueActualBdRoundTripTest {
         previous(second, 0);
         var report = reports.build(CURRENT);
         assertEquals(PREVIOUS, report.previousBatchNo());
-        assertEquals(2, report.total().comparedTableCount());
-        assertEquals(4L, report.total().fieldCount());
-        assertEquals(2L, report.total().identicalFieldCount());
+        assertEquals(1, report.total().comparedTableCount());
+        assertEquals(2L, report.total().fieldCount());
+        assertEquals(1L, report.total().identicalFieldCount());
+        assertEquals(0, report.total().identicalTableCount());
         assertEquals(2, report.total().issueCount());
         assertEquals(3L, report.total().sameKeyDifferentRowCount());
         assertEquals(4, report.total().total528());
@@ -114,10 +115,18 @@ class ReplayDatabaseIssueActualBdRoundTripTest {
 
         byte[] exported = new ReplayDatabaseIssueReportWorkbookWriter().write(report);
         try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(exported))) {
-            var total = workbook.getSheet("领域汇总").getRow(report.rows().size() + 3);
-            assertEquals(4, total.getCell(7).getNumericCellValue());
-            assertEquals(2, total.getCell(8).getNumericCellValue());
-            assertEquals(1, total.getCell(11).getNumericCellValue());
+            var sheet = workbook.getSheet("领域汇总");
+            assertEquals("存款组", sheet.getRow(4).getCell(0).getStringCellValue());
+            for (var row : List.of(sheet.getRow(4), sheet.getRow(sheet.getLastRowNum()))) {
+                assertEquals(3, row.getCell(5).getNumericCellValue());
+                assertEquals(1, row.getCell(6).getNumericCellValue());
+                assertEquals(2, row.getCell(7).getNumericCellValue());
+                assertEquals(1, row.getCell(8).getNumericCellValue());
+                assertEquals(0, row.getCell(9).getNumericCellValue());
+                assertEquals(2, row.getCell(10).getNumericCellValue());
+                assertEquals(1, row.getCell(11).getNumericCellValue());
+                assertEquals(2, row.getCell(12).getNumericCellValue());
+            }
         }
         String output = System.getProperty("axon.actual.roundtrip.report.path");
         if (output != null) {

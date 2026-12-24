@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -42,14 +43,14 @@ public class ReplayDatabaseIssueReportService {
     private ReplayDatabaseIssueReport buildInside(String requested) {
         String batch = requested.isEmpty() ? dao.latestBatchName() : requested;
         if (!requested.isEmpty() && !dao.batchExists(requested)) throw new IllegalArgumentException("所选批次不存在，请刷新报表批次后重试");
-        var registration = batch == null ? null : dao.registrationSnapshot(batch);
+        var version = batch == null ? null : dao.registrationVersion(batch);
         String previousBatch = batch == null ? null : dao.previousDateBatchName(batch);
         TreeSet<String> types = new TreeSet<>();
         dao.currentIssueTypes().stream().map(ReplayDatabaseIssueReportService::normalized).filter(value -> !value.isEmpty()).forEach(types::add);
         Map<String, DomainTotals> domains = new LinkedHashMap<>();
         STANDARD_DOMAINS.forEach(name -> domains.put(name, new DomainTotals(name)));
-        Map<String, TableTotals> tables = new LinkedHashMap<>();
-        Map<Long, DomainTotals> unrepairedCandidates = new HashMap<>();
+        Map<String, ConfigurationTotals> configurations = new LinkedHashMap<>();
+        Map<Long, ConfigurationTotals> unrepairedCandidates = new HashMap<>();
         boolean[] legacy = {false};
         boolean[] excludedMember = {false};
         if (batch != null) {
@@ -58,37 +59,30 @@ public class ReplayDatabaseIssueReportService {
                     excludedMember[0] = true;
                     return;
                 }
-                String domainName = normalized(registration == null ? input.domain() : registration.table(input.tableName()).domain());
-                if (domainName.isEmpty()) domainName = "未分配领域";
-                DomainTotals domain = domains.computeIfAbsent(domainName, DomainTotals::new);
+                ConfigurationTotals config = configurations.computeIfAbsent(input.tableName(),
+                        ignored -> new ConfigurationTotals(input.domain()));
                 JsonNode snapshot = readSnapshot(input);
                 long difference = number(snapshot, "differenceCount", input);
                 String type = normalized(input.issueType());
                 if (!type.isEmpty()) types.add(type);
                 if (difference > 0 && normalized(input.defectRepairDate()).isEmpty()) {
-                    domain.issues = add(domain.issues, 1);
-                    if (type.isEmpty()) domain.unprocessed = add(domain.unprocessed, 1);
-                    else domain.types.merge(type, 1L, ReplayDatabaseIssueReportService::add);
-                    if (previousBatch != null) {
-                        unrepairedCandidates.put(input.id(), domain);
-                    }
+                    config.issuesByType.merge(type, 1L, ReplayDatabaseIssueReportService::add);
+                    if (previousBatch != null) unrepairedCandidates.put(input.id(), config);
                 }
-                TableTotals table = tables.computeIfAbsent(input.tableName(), ignored -> new TableTotals(domain.name));
                 if ("表级".equals(input.issueLevel())) {
-                    table.hasTableInput = true;
-                    table.total528 = Math.max(table.total528, number(snapshot, "total528", input));
-                    table.totalCcbs = Math.max(table.totalCcbs, number(snapshot, "totalCcbs", input));
-                    table.only528 = Math.max(table.only528, number(snapshot, "only528Count", input));
-                    table.onlyCcbs = Math.max(table.onlyCcbs, number(snapshot, "onlyCcbsCount", input));
-                    table.tableDifference = Math.max(table.tableDifference, difference);
+                    config.hasTableInput = true;
+                    config.total528 = Math.max(config.total528, number(snapshot, "total528", input));
+                    config.totalCcbs = Math.max(config.totalCcbs, number(snapshot, "totalCcbs", input));
+                    config.only528 = Math.max(config.only528, number(snapshot, "only528Count", input));
+                    config.onlyCcbs = Math.max(config.onlyCcbs, number(snapshot, "onlyCcbsCount", input));
+                    config.tableDifference = Math.max(config.tableDifference, difference);
                     if (snapshot.hasNonNull("sameKeyDifferentRowCount")) {
-                        table.sameKeyDifferentRows = Math.max(table.sameKeyDifferentRows,
+                        config.sameKeyDifferentRows = Math.max(config.sameKeyDifferentRows,
                                 number(snapshot, "sameKeyDifferentRowCount", input));
-                    } else table.sameKeyDifferentRowsUnknown = true;
+                    } else config.sameKeyDifferentRowsUnknown = true;
                 } else if ("字段级".equals(input.issueLevel())) {
-                    table.fieldDifference = add(table.fieldDifference, difference);
-                    domain.fieldDifference = add(domain.fieldDifference, difference);
-                    if (difference > 0) table.differingFieldIds.add(input.id());
+                    config.fieldDifference = add(config.fieldDifference, difference);
+                    if (difference > 0) config.differingFields.add(fieldKey(snapshot, input));
                 } else {
                     legacy[0] = true;
                 }
@@ -97,45 +91,20 @@ public class ReplayDatabaseIssueReportService {
         // Consume the selected stream completely before opening another Connector/J streaming result set.
         if (previousBatch != null && !unrepairedCandidates.isEmpty()) {
             dao.forEachImportedIssue(previousBatch, input -> {
-                DomainTotals domain = unrepairedCandidates.remove(input.id());
-                if (domain == null || "不参与比对".equals(input.issueStatus())) return;
+                ConfigurationTotals config = unrepairedCandidates.remove(input.id());
+                if (config == null || "不参与比对".equals(input.issueStatus())) return;
                 if (number(readSnapshot(input), "differenceCount", input) > 0) {
-                    domain.previousUnrepairedIssues = add(domain.previousUnrepairedIssues, 1);
+                    config.previousUnrepairedIssues = add(config.previousUnrepairedIssues, 1);
                 }
             });
         }
         // An existing batch with no retained inputs may be an old all-consistent import, not proof of zero compared tables.
-        boolean tableMetricsComplete = batch == null
-                || (tables.isEmpty() ? excludedMember[0] : tables.values().stream().allMatch(table -> table.hasTableInput));
-        if (tables.isEmpty() && !tableMetricsComplete) {
+        boolean tableMetricsComplete = batch == null || (configurations.isEmpty() ? excludedMember[0]
+                : configurations.values().stream().allMatch(config -> config.hasTableInput));
+        if (configurations.isEmpty() && !tableMetricsComplete) {
             domains.values().forEach(domain -> domain.sameKeyDifferentRowsUnknown = true);
         }
-        List<String> participating = tables.entrySet().stream().filter(entry -> entry.getValue().hasTableInput).map(Map.Entry::getKey).toList();
-        Map<String, Long> configuredFields = registration == null ? dao.configuredFieldCounts(participating) : Map.of();
-        tables.forEach((name, table) -> {
-            DomainTotals domain = domains.get(table.domain);
-            if (!table.hasTableInput) {
-                domain.sameKeyDifferentRowsUnknown = true;
-                return;
-            }
-            domain.total528 = add(domain.total528, table.total528);
-            domain.totalCcbs = add(domain.totalCcbs, table.totalCcbs);
-            domain.only528 = add(domain.only528, table.only528);
-            domain.onlyCcbs = add(domain.onlyCcbs, table.onlyCcbs);
-            domain.tables = add(domain.tables, 1);
-            if (table.tableDifference == 0 && table.fieldDifference == 0 && table.sameKeyDifferentRows == 0) {
-                domain.identical = add(domain.identical, 1);
-            }
-            domain.sameKeyDifferentRows = add(domain.sameKeyDifferentRows, table.sameKeyDifferentRows);
-            domain.sameKeyDifferentRowsUnknown |= table.sameKeyDifferentRowsUnknown;
-            Long count = registration == null ? configuredFields.get(name) : Long.valueOf(registration.table(name).fieldCount());
-            if (count == null) domain.fieldsUnknown = true;
-            else {
-                domain.fields = add(domain.fields, count);
-                if (table.differingFieldIds.size() > count) domain.fieldsInconsistent = true;
-                else domain.identicalFields = add(domain.identicalFields, count - table.differingFieldIds.size());
-            }
-        });
+        aggregateBySource(configurations, dao.configurations(version, configurations.keySet()), domains);
         List<String> orderedDomains = new ArrayList<>(STANDARD_DOMAINS);
         domains.keySet().stream().filter(name -> !STANDARD_DOMAINS.contains(name)).sorted().forEach(orderedDomains::add);
         List<Row> rows = new ArrayList<>();
@@ -151,25 +120,53 @@ public class ReplayDatabaseIssueReportService {
                 "指标使用该批次最后一次导入仍实际出现的原始快照；旧数据没有该批次导入历史时使用当前批次快照。",
                 "问题总数为所选批次差异笔数大于零、且当前缺陷修复日期为空（NULL、空串或仅空白）的表级及字段级问题数量；已填写修复日期的不计入。问题类型使用数据库当前实际值，不因状态或类型名称额外排除日期为空的问题。",
                 "问题总数、未处理及各问题类型使用同一未修复问题范围，问题总数=未处理+各实际问题类型数量之和。未处理表示当前问题类型为空；排查进度=(问题总数-未处理)/问题总数，合计按总问题数计算，空数据为0%。",
-                "主键相同、字段不同取所选批次表明细保存的原始数量，每张参与表累计一次，再按领域汇总。字段级差异数量用于字段问题统计。",
-                "字段总数按每张表的登记字段分别计数，例如A表.a和B表.a共计2个字段。比对一致字段数量=字段总数-本批正差异字段数量，一个字段差异多笔仍只扣1个字段，表级问题不扣字段数。字段总数未知或表级原始明细不完整时，比对一致字段数量显示为—。",
+                "同一领域内，同一来源表的不同下标合并为一张表。所有参与配置均无差异，才计为一张比对一致表。问题总数、未处理、各类问题及上一批遗留均按各配置的问题分别累计。",
+                "528总量、ccbs总量、两侧独有数及主键相同、字段不同的记录数取所选批次表明细原始数量，每个参与配置累计一次。",
+                "字段总数按同一来源表各参与配置的登记字段名去重，不同表的同名字段分别计数。比对一致字段数量等于字段总数减去有正差异的字段数。同一字段在多个下标有差异也只扣一次，表级问题不扣字段数。",
                 previousBatch == null
                         ? "上一批遗留问题总数：无更早日期批次，遗留数为0。"
                         : "上一日期批次：" + previousBatch + "；取最近一个更早业务日期最后导入的批次，导入时间相同时按批次号倒序选择。上一批遗留问题总数与问题总数采用相同未修复口径，仅统计两批都实际有正差异、且当前缺陷修复日期为空的相同问题；所选批次没有出现的ID直接忽略，归所选批次领域。",
-                registration == null
-                        ? "字段总数取参与表当前唯一有效登记配置，不代表历史批次原始字段数；缺登记或多份有效登记时留空。"
-                        : "登记历史版本为 " + registration.versionNo() + "。字段总数取本批次参与表在该版本中的字段数量，零字段计为0。",
-                registration == null
+                version == null
+                        ? "字段总数取各参与配置的当前唯一有效登记。缺登记或有多份有效登记时，字段总数和比对一致字段数量显示为—。"
+                        : "登记历史版本为 " + version.versionNo() + "。只合并本批次实际参与配置在该版本中登记的字段，零字段计为0。",
+                version == null
                         ? "领域取当前表人员清单；无领域映射的表保留在未分配领域。"
                         : "领域取本批次关联的登记历史版本，与参与表字段总数使用相同快照。"));
         if (total.sameKeyDifferentRowsUnknown) {
-            notes.add("部分参与表未保存主键相同、字段不同的原始数量，对应领域及合计显示为—。需从原始Excel补回该批次每表数量后重新生成。历史批次使用自己的导入快照。普通重新导入仍会执行现有的问题状态更新规则。");
+            notes.add("部分参与表未保存主键相同、字段不同的原始数量，对应领域及合计显示为—。需从原始Excel补回该批次每个配置的数量后重新生成。历史批次使用自己的导入快照。普通重新导入仍会执行现有的问题状态更新规则。");
         }
         if (total.fieldsInconsistent) notes.add("部分参与表的差异字段数量超过登记字段总数，字段来源与导入数据不匹配；对应领域及合计的比对一致字段数量显示为—，请核对登记版本或当前字段配置。");
         if (!tableMetricsComplete) notes.add("此批次含旧格式或遗留问题，缺少完整表级原始明细；528/ccbs总量、两侧独有数、参与表数、字段总数、比对一致字段数量及一致表数无法可靠还原，在汇总表显示为—，不以0代替未知值。字段差异和问题分类仍按已保存输入统计。");
         else if (legacy[0]) notes.add("此批次含旧格式问题级别（仅528/仅ccbs等），未知级别未作为字段级差异累计；表级指标仅使用完整表级原始明细。");
         return new ReplayDatabaseIssueReport(batch, new ArrayList<>(types), rows, total.row(types, tableMetricsComplete), notes,
-                tableMetricsComplete, registration == null ? null : registration.versionNo(), previousBatch);
+                tableMetricsComplete, version == null ? null : version.versionNo(), previousBatch);
+    }
+
+    private static void aggregateBySource(Map<String, ConfigurationTotals> configurations,
+                                          Map<String, ReplayDatabaseIssueReportDao.Configuration> registrations,
+                                          Map<String, DomainTotals> domains) {
+        // Execution volumes and issue identities belong to a configuration. Only coverage is shared by source.
+        Map<SourceKey, SourceTotals> sources = new HashMap<>();
+        configurations.forEach((code, config) -> {
+            var registered = registrations.get(code);
+            String domainName = normalized(registered == null ? config.fallbackDomain : registered.domain());
+            if (domainName.isEmpty()) domainName = "未分配领域";
+            DomainTotals domain = domains.computeIfAbsent(domainName, DomainTotals::new);
+            domain.include(config);
+            if (!config.hasTableInput) return;
+            SourceKey key = registered == null ? new SourceKey(domainName, "", code)
+                    : new SourceKey(domainName, registered.schemaName(), registered.sourceTable());
+            SourceTotals source = sources.computeIfAbsent(key, ignored -> new SourceTotals());
+            source.identical &= config.tableDifference == 0 && config.fieldDifference == 0 && config.sameKeyDifferentRows == 0;
+            if (registered == null) {
+                domain.fieldsUnknown = true;
+            } else {
+                source.fields.addAll(registered.fields());
+                source.differingFields.addAll(config.differingFields);
+                if (config.differingFields.size() > registered.fields().size()) domain.fieldsInconsistent = true;
+            }
+        });
+        sources.forEach((key, source) -> domains.get(key.domain()).include(source));
     }
 
     private JsonNode readSnapshot(ReplayDatabaseIssueReportDao.ImportedIssue input) {
@@ -205,14 +202,30 @@ public class ReplayDatabaseIssueReportService {
         catch (ArithmeticException exception) { throw new IllegalArgumentException("报表汇总数值超出整数范围，请检查导入数据"); }
     }
 
-    private static final class TableTotals {
-        final String domain;
+    private static String fieldKey(JsonNode snapshot, ReplayDatabaseIssueReportDao.ImportedIssue input) {
+        String name = normalized(snapshot.path("fieldName").asText(""));
+        if (name.isEmpty()) name = normalized(input.fieldName());
+        // Pre-projection records without a field name must not collapse into a single blank field.
+        return name.isEmpty() ? "#" + input.id() : name.toLowerCase(Locale.ROOT);
+    }
+
+    private static final class ConfigurationTotals {
+        final String fallbackDomain;
         boolean hasTableInput;
         long total528, totalCcbs, only528, onlyCcbs, tableDifference, fieldDifference;
-        long sameKeyDifferentRows;
+        long sameKeyDifferentRows, previousUnrepairedIssues;
         boolean sameKeyDifferentRowsUnknown;
-        final Set<Long> differingFieldIds = new HashSet<>();
-        TableTotals(String domain) { this.domain = domain; }
+        final Set<String> differingFields = new HashSet<>();
+        final Map<String, Long> issuesByType = new HashMap<>();
+        ConfigurationTotals(String fallbackDomain) { this.fallbackDomain = fallbackDomain; }
+    }
+
+    private record SourceKey(String domain, String schema, String table) {}
+
+    private static final class SourceTotals {
+        boolean identical = true;
+        final Set<String> fields = new HashSet<>();
+        final Set<String> differingFields = new HashSet<>();
     }
 
     private static final class DomainTotals {
@@ -225,6 +238,28 @@ public class ReplayDatabaseIssueReportService {
         boolean sameKeyDifferentRowsUnknown;
         final Map<String, Long> types = new HashMap<>();
         DomainTotals(String name) { this.name = name; }
+        void include(ConfigurationTotals config) {
+            config.issuesByType.forEach((type, count) -> {
+                issues = add(issues, count);
+                if (type.isEmpty()) unprocessed = add(unprocessed, count);
+                else types.merge(type, count, ReplayDatabaseIssueReportService::add);
+            });
+            previousUnrepairedIssues = add(previousUnrepairedIssues, config.previousUnrepairedIssues);
+            fieldDifference = add(fieldDifference, config.fieldDifference);
+            total528 = add(total528, config.total528);
+            totalCcbs = add(totalCcbs, config.totalCcbs);
+            only528 = add(only528, config.only528);
+            onlyCcbs = add(onlyCcbs, config.onlyCcbs);
+            sameKeyDifferentRows = add(sameKeyDifferentRows, config.sameKeyDifferentRows);
+            sameKeyDifferentRowsUnknown |= !config.hasTableInput || config.sameKeyDifferentRowsUnknown;
+        }
+        void include(SourceTotals source) {
+            tables = add(tables, 1);
+            if (source.identical) identical = add(identical, 1);
+            fields = add(fields, source.fields.size());
+            if (source.differingFields.size() > source.fields.size()) fieldsInconsistent = true;
+            else identicalFields = add(identicalFields, source.fields.size() - source.differingFields.size());
+        }
         void include(DomainTotals other) {
             total528 = add(total528, other.total528); totalCcbs = add(totalCcbs, other.totalCcbs);
             only528 = add(only528, other.only528); onlyCcbs = add(onlyCcbs, other.onlyCcbs);
