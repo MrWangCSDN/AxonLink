@@ -34,6 +34,7 @@ class ReplayDatabaseIssueReportMysqlTest {
             new ResourceDatabasePopulator(
                     new ClassPathResource("db/daoindex/V62__dii_replay_database_comparison_fields.sql"),
                     new ClassPathResource("db/daoindex/V77__replay_database_issues.sql"),
+                    new ClassPathResource("db/daoindex/V78__replay_database_issue_review_projection.sql"),
                     new ClassPathResource("db/daoindex/V82__replay_database_table_person.sql"),
                     new ClassPathResource("db/daoindex/V89__replay_database_issue_registration_version.sql"))
                     .execute(source);
@@ -143,6 +144,14 @@ class ReplayDatabaseIssueReportMysqlTest {
             assertEquals(2, sameNamedType.total().issueCount());
             assertEquals(2, sameNamedType.total().fieldDifferenceCount());
             assertEquals(1L, sameNamedType.total().typeCounts().get("不参与比对"));
+
+            jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',review_status='已审核' WHERE id IN (1,2)");
+            var approved = service.build(null).total();
+            assertEquals(1L, approved.identicalFieldCount());
+            assertEquals(1, approved.identicalTableCount());
+            assertEquals(5, approved.onlyCcbsCount());
+            assertEquals(2L, approved.sameKeyDifferentRowCount());
+            assertEquals(2, approved.previousUnrepairedIssueCount());
         } finally {
             admin.execute("DROP DATABASE " + database);
         }

@@ -34,6 +34,7 @@ class ReplayDatabaseIssueReportRegistrationVersionTest {
         new ResourceDatabasePopulator(new ClassPathResource("db/daoindex/V91__replay_db_compare_custom_sql.sql"))
                 .execute(jdbc.getDataSource());
         com.axonlink.ai.replay.dbcompare.ReplayDbCompareMultiConfigurationFixture.install(jdbc);
+        jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN review_status VARCHAR(32) NOT NULL DEFAULT ''");
         jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN defect_repair_date VARCHAR(32) NOT NULL DEFAULT ''");
         service = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc));
         version(10, VERSION, 107);

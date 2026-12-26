@@ -31,8 +31,82 @@ class ReplayDatabaseIssueReportMetricsTest {
                 new ClassPathResource("db/daoindex/V89__replay_database_issue_registration_version.sql"))
                 .execute(jdbc.getDataSource());
         ReplayDbCompareMultiConfigurationFixture.install(jdbc);
+        jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN review_status VARCHAR(32) NOT NULL DEFAULT ''");
         jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN defect_repair_date VARCHAR(32) DEFAULT ''");
         service = new ReplayDatabaseIssueReportService(new ReplayDatabaseIssueReportDao(jdbc));
+    }
+
+    @Test
+    void historicalTableDifferenceNeedsBothCurrentNoActionAndApprovalRegardlessOfRepairDate() {
+        batch(CURRENT, "2026-11-26 10:00:00");
+        batch(PREVIOUS, "2026-11-25 10:00:00");
+        configuration(1, "a", "公共组", 2);
+        issue(1, "a", "", 0, "2026-11-26");
+        history(1, PREVIOUS, """
+                {"differenceCount":3,"only528Count":1,"onlyCcbsCount":2,"sameKeyDifferentRowCount":0,
+                 "issueStatus":"无需处理","reviewStatus":"已审核"}
+                """, true);
+
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',issue_type='设计差异问题'");
+        for (String review : new String[]{"", "待审核", "已驳回"}) {
+            jdbc.update("UPDATE dii_replay_database_issue SET review_status=?", review);
+            assertEquals(0, service.build(PREVIOUS).total().identicalTableCount(), "不能用旧快照或修复日期代替审核");
+        }
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='已修复',review_status='已审核'");
+        assertEquals(0, service.build(PREVIOUS).total().identicalTableCount(), "残留审核状态不能单独生效");
+
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',defect_repair_date=NULL");
+        var approved = service.build(PREVIOUS);
+        assertEquals(1, row(approved, "公共组").identicalTableCount());
+        assertEquals(1, approved.total().identicalTableCount());
+        assertEquals(2L, approved.total().identicalFieldCount());
+        assertEquals(1, approved.total().only528Count());
+        assertEquals(2, approved.total().onlyCcbsCount());
+        assertEquals(1, approved.total().issueCount(), "问题数仍按原始差异和当前修复日期统计");
+    }
+
+    @Test
+    void tableAndEveryDifferingFieldNeedIndependentApprovalEvenWhenTheyOverlapInOneRecord() {
+        batch(CURRENT, "2026-11-26 10:00:00");
+        configuration(1, "a", "公共组", 3);
+        issue(1, "a", "", 2, "");
+        history(1, CURRENT, "{\"differenceCount\":2,\"onlyCcbsCount\":2,\"sameKeyDifferentRowCount\":1}", true);
+        issue(2, "a", "f0", 1, "");
+        issue(3, "a", "f1", 1, "");
+        issue(4, "a", "f2", 0, "");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',review_status='已审核' WHERE id IN (1,2)");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',review_status='待审核' WHERE id=3");
+        var partial = service.build(CURRENT).total();
+        assertEquals(2L, partial.identicalFieldCount());
+        assertEquals(0, partial.identicalTableCount(), "表级通过不能覆盖待审核的 f1");
+
+        jdbc.update("UPDATE dii_replay_database_issue SET review_status='已审核' WHERE id=3");
+        jdbc.update("UPDATE dii_replay_database_issue SET review_status='待审核' WHERE id=1");
+        var fieldsOnly = service.build(CURRENT).total();
+        assertEquals(3L, fieldsOnly.identicalFieldCount());
+        assertEquals(0, fieldsOnly.identicalTableCount(), "字段全部通过不能覆盖待审核的表级问题");
+
+        jdbc.update("UPDATE dii_replay_database_issue SET review_status='已审核' WHERE id=1");
+        var approved = service.build(CURRENT).total();
+        assertEquals(1, approved.identicalTableCount());
+        assertEquals(3L, approved.identicalFieldCount());
+        assertEquals(1L, approved.sameKeyDifferentRowCount());
+        assertEquals(2, approved.fieldDifferenceCount());
+        assertEquals(2, approved.onlyCcbsCount());
+    }
+
+    @Test
+    void approvalCannotHideMissingDetailOrAContradictoryRegistration() {
+        batch(CURRENT, "2026-11-26 10:00:00");
+        configuration(1, "a", "公共组", 0);
+        issue(1, "a", "", 0, "");
+        history(1, CURRENT, "{\"differenceCount\":0,\"sameKeyDifferentRowCount\":2}", true);
+        issue(2, "a", "f0", 1, "");
+        jdbc.update("UPDATE dii_replay_database_issue SET issue_status='无需处理',review_status='已审核' WHERE id=2");
+
+        var total = service.build(CURRENT).total();
+        assertNull(total.identicalFieldCount(), "登记为零个字段，却存在正差异字段");
+        assertEquals(0, total.identicalTableCount(), "差异字段明细只有一笔，无法覆盖两条差异记录");
     }
 
     @Test

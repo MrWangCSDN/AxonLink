@@ -25,6 +25,7 @@ class ReplayDatabaseIssueReportPreviousBatchDaoTest {
                 new ClassPathResource("db/daoindex/V77__replay_database_issues.sql"),
                 new ClassPathResource("db/daoindex/V82__replay_database_table_person.sql"))
                 .execute(jdbc.getDataSource());
+        jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN review_status VARCHAR(32) NOT NULL DEFAULT ''");
         jdbc.execute("ALTER TABLE dii_replay_database_issue ADD COLUMN defect_repair_date VARCHAR(32) NOT NULL DEFAULT ''");
         dao = new ReplayDatabaseIssueReportDao(jdbc);
         batch(SELECTED, "2026-11-26", "2026-11-26 10:00:00");

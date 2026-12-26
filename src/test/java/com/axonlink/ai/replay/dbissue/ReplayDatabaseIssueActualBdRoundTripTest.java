@@ -141,6 +141,58 @@ class ReplayDatabaseIssueActualBdRoundTripTest {
         assertEquals("", dao.findByIssueId("a_1-amount").get("defectRepairDate"));
     }
 
+    @Test
+    void sameFieldCountsAsIdenticalOnlyAfterApprovalOnEveryParticipatingConfiguration() throws Exception {
+        new ResourceDatabasePopulator(new ClassPathResource("db/user/01_user_ddl.sql")).execute(jdbc.getDataSource());
+        jdbc.update("INSERT INTO ccbs_ai_sys_user(username,real_name,status) VALUES ('creator','创建人',1)");
+        jdbc.update("UPDATE dii_replay_database_table_person SET technology_owner_usernames='creator' WHERE table_name='a'");
+        var file = new MockMultipartFile("file", "BD.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                resource("actual-bd-export.xlsx"));
+        imports.importFile(file, CURRENT, ACTOR, null, context.path("reorderedVersion").asText());
+        var first = requestNoAction("a-amount");
+        var second = requestNoAction("a_1-amount");
+        approve(first);
+
+        var partial = reports.build(CURRENT).total();
+        assertEquals(1L, partial.identicalFieldCount(), "a_1.amount 仍待审核，只有 id 一致");
+        assertEquals(0, partial.identicalTableCount());
+        assertEquals(1, partial.issueCount());
+
+        approve(second);
+        var approved = reports.build(CURRENT);
+        assertEquals(3, approved.total().fieldDifferenceCount());
+        var bytes = new ReplayDatabaseIssueReportWorkbookWriter().write(approved);
+        try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+            var sheet = workbook.getSheet("领域汇总");
+            for (var row : List.of(sheet.getRow(4), sheet.getRow(sheet.getLastRowNum()))) {
+                assertEquals(3, row.getCell(5).getNumericCellValue(), "主键相同、字段不同仍保留原始笔数");
+                assertEquals(1, row.getCell(6).getNumericCellValue());
+                assertEquals(2, row.getCell(7).getNumericCellValue());
+                assertEquals(2, row.getCell(8).getNumericCellValue(), "两个下标的 amount 均已审核");
+                assertEquals(1, row.getCell(9).getNumericCellValue());
+                assertEquals(0, row.getCell(10).getNumericCellValue());
+            }
+        }
+
+        var current = dao.findByIssueId("a-amount");
+        imports.update(((Number) current.get("id")).longValue(), Map.of("version", current.get("version"),
+                "issueStatus", "打开", "issueType", "联机代码问题"), ACTOR);
+        var reopened = reports.build(CURRENT).total();
+        assertEquals(1L, reopened.identicalFieldCount());
+        assertEquals(0, reopened.identicalTableCount());
+    }
+
+    private Map<String, Object> requestNoAction(String issueId) {
+        var issue = dao.findByIssueId(issueId);
+        return imports.update(((Number) issue.get("id")).longValue(), Map.of("version", issue.get("version"),
+                "issueStatus", "无需处理", "issueType", "设计差异问题"), ACTOR);
+    }
+
+    private void approve(Map<String, Object> issue) {
+        imports.approve(((Number) issue.get("id")).longValue(),
+                Map.of("version", issue.get("version"), "reason", "已核对业务规则"), ACTOR);
+    }
+
     private void installFrozenVersion() throws Exception {
         jdbc.update("INSERT INTO dii_replay_db_compare_version(version_no,configuration_hash,table_count,field_count,generated_by,generated_name,generated_at) "
                 + "VALUES (?, ?,3,6,'creator','创建人','2026-11-26 20:00:01')", context.path("reorderedVersion").asText(),

@@ -79,7 +79,11 @@ public class ReplayDatabaseIssueReportDao {
     }
 
     record ImportedIssue(long id, String tableName, String fieldName, String issueLevel, String issueType, String issueStatus,
-                         String domain, String rawSnapshot, String defectRepairDate) {}
+                         String reviewStatus, String domain, String rawSnapshot, String defectRepairDate) {
+        boolean approvedNoAction() {
+            return "无需处理".equals(issueStatus) && "已审核".equals(reviewStatus);
+        }
+    }
 
     void forEachImportedIssue(String batchNo, Consumer<ImportedIssue> consumer) {
         String sql = """
@@ -90,7 +94,7 @@ public class ReplayDatabaseIssueReportDao {
                     WHERE batch_no=? AND import_event=1
                 )
                 SELECT i.id, LOWER(i.table_name) AS table_name, i.field_name, i.issue_level, i.issue_type, i.issue_status,
-                       p.domain_name, i.defect_repair_date,
+                       i.review_status, p.domain_name, i.defect_repair_date,
                        CASE WHEN h.issue_id IS NULL THEN i.data_snapshot ELSE h.incoming_snapshot END AS raw_snapshot
                 FROM dii_replay_database_issue i
                 LEFT JOIN ranked_imports h ON h.issue_id=i.id AND h.rn=1
@@ -108,8 +112,8 @@ public class ReplayDatabaseIssueReportDao {
             return statement;
         }, (RowCallbackHandler) rs -> consumer.accept(new ImportedIssue(
                 rs.getLong("id"), rs.getString("table_name"), rs.getString("field_name"), rs.getString("issue_level"),
-                rs.getString("issue_type"), rs.getString("issue_status"), rs.getString("domain_name"), rs.getString("raw_snapshot"),
-                rs.getString("defect_repair_date"))));
+                rs.getString("issue_type"), rs.getString("issue_status"), rs.getString("review_status"),
+                rs.getString("domain_name"), rs.getString("raw_snapshot"), rs.getString("defect_repair_date"))));
     }
 
     record Configuration(long id, String schemaName, String sourceTable, String domain, Set<String> fields) {}

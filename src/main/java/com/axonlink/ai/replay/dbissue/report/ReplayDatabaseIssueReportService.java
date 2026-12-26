@@ -75,14 +75,19 @@ public class ReplayDatabaseIssueReportService {
                     config.totalCcbs = Math.max(config.totalCcbs, number(snapshot, "totalCcbs", input));
                     config.only528 = Math.max(config.only528, number(snapshot, "only528Count", input));
                     config.onlyCcbs = Math.max(config.onlyCcbs, number(snapshot, "onlyCcbsCount", input));
-                    config.tableDifference = Math.max(config.tableDifference, difference);
+                    if (difference > 0 && !input.approvedNoAction()) config.hasBlockingTableDifference = true;
                     if (snapshot.hasNonNull("sameKeyDifferentRowCount")) {
                         config.sameKeyDifferentRows = Math.max(config.sameKeyDifferentRows,
                                 number(snapshot, "sameKeyDifferentRowCount", input));
                     } else config.sameKeyDifferentRowsUnknown = true;
                 } else if ("字段级".equals(input.issueLevel())) {
                     config.fieldDifference = add(config.fieldDifference, difference);
-                    if (difference > 0) config.differingFields.add(fieldKey(snapshot, input));
+                    if (difference > 0) {
+                        String field = fieldKey(snapshot, input);
+                        // Raw differences still validate the registration even after approval.
+                        config.differingFields.add(field);
+                        if (!input.approvedNoAction()) config.blockingFields.add(field);
+                    }
                 } else {
                     legacy[0] = true;
                 }
@@ -120,9 +125,11 @@ public class ReplayDatabaseIssueReportService {
                 "指标使用该批次最后一次导入仍实际出现的原始快照；旧数据没有该批次导入历史时使用当前批次快照。",
                 "问题总数为所选批次差异笔数大于零、且当前缺陷修复日期为空（NULL、空串或仅空白）的表级及字段级问题数量；已填写修复日期的不计入。问题类型使用数据库当前实际值，不因状态或类型名称额外排除日期为空的问题。",
                 "问题总数、未处理及各问题类型使用同一未修复问题范围，问题总数=未处理+各实际问题类型数量之和。未处理表示当前问题类型为空；排查进度=(问题总数-未处理)/问题总数，合计按总问题数计算，空数据为0%。",
-                "同一领域内，同一来源表的不同下标合并为一张表。所有参与配置均无差异，才计为一张比对一致表。问题总数、未处理、各类问题及上一批遗留均按各配置的问题分别累计。",
+                "同一领域内，同一来源表的不同下标合并为一张表。问题总数、未处理、各类问题及上一批遗留均按各配置的问题分别累计。",
+                "有差异的问题只有当前状态为“无需处理”且审核通过（已审核）才按一致处理。待审核、未审核或仅填写修复日期均不算通过。历史批次也取导出时的审核结果。",
+                "比对一致表数量要求所有参与下标的表级和字段级差异都通过。表级通过不能覆盖待审字段，字段全部通过也不能覆盖待审的表级差异。原始差异记录缺少对应字段明细时不算一致表。",
                 "528总量、ccbs总量、两侧独有数及主键相同、字段不同的记录数取所选批次表明细原始数量，每个参与配置累计一次。",
-                "字段总数按同一来源表各参与配置的登记字段名去重，不同表的同名字段分别计数。比对一致字段数量等于字段总数减去有正差异的字段数。同一字段在多个下标有差异也只扣一次，表级问题不扣字段数。",
+                "字段总数按同一来源表各参与配置的登记字段名去重，不同表的同名字段分别计数。比对一致字段数量等于字段总数减去仍有未通过差异的字段数。同一字段只要有一个下标的差异未通过，就扣一次。表级问题不扣字段数。",
                 previousBatch == null
                         ? "上一批遗留问题总数：无更早日期批次，遗留数为0。"
                         : "上一日期批次：" + previousBatch + "；取最近一个更早业务日期最后导入的批次，导入时间相同时按批次号倒序选择。上一批遗留问题总数与问题总数采用相同未修复口径，仅统计两批都实际有正差异、且当前缺陷修复日期为空的相同问题；所选批次没有出现的ID直接忽略，归所选批次领域。",
@@ -157,12 +164,13 @@ public class ReplayDatabaseIssueReportService {
             SourceKey key = registered == null ? new SourceKey(domainName, "", code)
                     : new SourceKey(domainName, registered.schemaName(), registered.sourceTable());
             SourceTotals source = sources.computeIfAbsent(key, ignored -> new SourceTotals());
-            source.identical &= config.tableDifference == 0 && config.fieldDifference == 0 && config.sameKeyDifferentRows == 0;
+            source.identical &= config.isIdentical();
             if (registered == null) {
                 domain.fieldsUnknown = true;
             } else {
                 source.fields.addAll(registered.fields());
                 source.differingFields.addAll(config.differingFields);
+                source.blockingFields.addAll(config.blockingFields);
                 if (config.differingFields.size() > registered.fields().size()) domain.fieldsInconsistent = true;
             }
         });
@@ -212,12 +220,20 @@ public class ReplayDatabaseIssueReportService {
     private static final class ConfigurationTotals {
         final String fallbackDomain;
         boolean hasTableInput;
-        long total528, totalCcbs, only528, onlyCcbs, tableDifference, fieldDifference;
+        boolean hasBlockingTableDifference;
+        long total528, totalCcbs, only528, onlyCcbs, fieldDifference;
         long sameKeyDifferentRows, previousUnrepairedIssues;
         boolean sameKeyDifferentRowsUnknown;
         final Set<String> differingFields = new HashSet<>();
+        final Set<String> blockingFields = new HashSet<>();
         final Map<String, Long> issuesByType = new HashMap<>();
         ConfigurationTotals(String fallbackDomain) { this.fallbackDomain = fallbackDomain; }
+
+        boolean isIdentical() {
+            // As in the importer, each differing row must contribute to at least one field count.
+            // Once the field differences are approved, the raw row count is not a separate issue.
+            return !hasBlockingTableDifference && blockingFields.isEmpty() && fieldDifference >= sameKeyDifferentRows;
+        }
     }
 
     private record SourceKey(String domain, String schema, String table) {}
@@ -226,6 +242,7 @@ public class ReplayDatabaseIssueReportService {
         boolean identical = true;
         final Set<String> fields = new HashSet<>();
         final Set<String> differingFields = new HashSet<>();
+        final Set<String> blockingFields = new HashSet<>();
     }
 
     private static final class DomainTotals {
@@ -258,7 +275,7 @@ public class ReplayDatabaseIssueReportService {
             if (source.identical) identical = add(identical, 1);
             fields = add(fields, source.fields.size());
             if (source.differingFields.size() > source.fields.size()) fieldsInconsistent = true;
-            else identicalFields = add(identicalFields, source.fields.size() - source.differingFields.size());
+            else identicalFields = add(identicalFields, source.fields.size() - source.blockingFields.size());
         }
         void include(DomainTotals other) {
             total528 = add(total528, other.total528); totalCcbs = add(totalCcbs, other.totalCcbs);
