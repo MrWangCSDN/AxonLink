@@ -12,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.axonlink.ai.daoindex.errorcode.scan.ErrorCodeExceptionTypeResolver.Match.MATCH;
 import static com.axonlink.ai.daoindex.errorcode.scan.ErrorCodeExceptionTypeResolver.Match.NO_MATCH;
@@ -79,6 +80,49 @@ class ErrorCodeExceptionTypeResolverTest {
                 """);
 
         assertEquals(MATCH, match(unit));
+    }
+
+    @Test
+    void overloadedStaticImportsSelectTheFactoryThatAcceptsTheArgument() throws Exception {
+        writeSource(generatedSources, "example/errors/OtherError.java", """
+                package example.errors;
+                public class OtherError {
+                    public static IllegalStateException E1654(int index) { return null; }
+                    static IllegalStateException E1654(String hidden) { return null; }
+                }
+                """);
+        writeSource(generatedSources, "example/errors/CardError.java", """
+                package example.errors;
+                public class CardError {
+                    public static IllegalStateException E1654(String card) { return null; }
+                }
+                """);
+        CompilationUnit unit = parse("""
+                package example.app;
+                import static example.errors.OtherError.*;
+                import static example.errors.CardError.*;
+                class Operation { void execute() { throw E1654("card"); } }
+                """);
+        var visitor = new ThrowStmtVisitor(unit, "Operation.java", null, new AtomicLong());
+        visitor.visit(unit, null);
+        assertEquals(1, visitor.getResults().size());
+        assertEquals("CardError", visitor.getResults().get(0).getErrorScope());
+    }
+
+    @Test
+    void explicitStaticImportTakesPriorityOverWildcardWhenMatchingCatchType() throws Exception {
+        writeSource(generatedSources, "example/errors/OtherError.java", """
+                package example.errors;
+                public class OtherError {
+                    public static IllegalArgumentException E1654() { return null; }
+                }
+                """);
+        String imports = """
+                import static example.errors.OtherError.*;
+                import static example.errors.CmError.Chrg.E1654;
+                """;
+        assertEquals(MATCH, match(imports, "E1654()", "example.error.BusinessException"));
+        assertEquals(NO_MATCH, match(imports, "E1654()", "IllegalArgumentException"));
     }
 
     @Test

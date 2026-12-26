@@ -171,6 +171,60 @@ class ErrorCodeScanServiceTest {
     }
 
     @Test
+    void staticWildcardImportsKeepBothUncaughtSitesFromTheMatchingFactory() throws Exception {
+        writeSource(sourceRoot, "app/resources/errors/DpGrpError.java", """
+                package app.resources.errors;
+                public class DpGrpError {
+                    public static class Dp06 {
+                        public static IllegalStateException E1939() { return new IllegalStateException(); }
+                    }
+                }
+                """);
+        writeSource(sourceRoot, "app/resources/errors/DpBnkCardError.java", """
+                package app.resources.errors;
+                public class DpBnkCardError {
+                    public static class Dp08 {
+                        public static IllegalStateException E3014() { return new IllegalStateException(); }
+                    }
+                }
+                """);
+        writeSource(sourceRoot, "app/Example.java", """
+                package app;
+                import static app.resources.errors.DpGrpError.Dp06.*;
+                import static app.resources.errors.DpBnkCardError.Dp08.*;
+                class Example {
+                    void run(boolean missing) {
+                        if (missing) throw E3014();
+                        throw E3014();
+                    }
+                    void handled() {
+                        try { throw E3014(); } catch (IllegalStateException e) { return; }
+                    }
+                }
+                """);
+        EmbeddedDatabase database = createDatabase();
+        try {
+            DiiErrorCodeDao dao = new DiiErrorCodeDao(new JdbcTemplate(database));
+            sourceService(dao, new ErrorCodeAttributionService(null, dao, null)).runSafely(false, false);
+
+            List<ErrorCodeThrow> rows = dao.listAllThrows();
+            assertEquals(List.of(6, 7), rows.stream().map(ErrorCodeThrow::getLineNo).sorted().toList());
+            for (ErrorCodeThrow row : rows) {
+                assertEquals("E3014", row.getErrorCode());
+                assertEquals("DpBnkCardError.Dp08", row.getErrorScope());
+                assertEquals("throw E3014();", row.getThrowText());
+            }
+            var reachable = new ErrorCodeAttributionService.ReachableMethod(
+                    "T1", "交易一", "deposit", "app.Example", "run", "COMP1", "业务构件");
+            dao.materializeTxErrorCodes(ErrorCodeAttributionService.joinToTxRows(List.of(reachable), rows));
+            assertEquals(2, dao.countByTxId("T1"));
+            assertEquals(1, dao.distinctCountByTxId("T1"));
+        } finally {
+            database.shutdown();
+        }
+    }
+
+    @Test
     void startupScanCanClearHandledDetailsWithoutMaterializingTransactions() throws Exception {
         writeFactory(sourceRoot);
         writeHandledThrow(sourceRoot);

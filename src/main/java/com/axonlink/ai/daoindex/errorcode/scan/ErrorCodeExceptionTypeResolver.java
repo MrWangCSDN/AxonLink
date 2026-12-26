@@ -2,7 +2,9 @@ package com.axonlink.ai.daoindex.errorcode.scan;
 
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParserConfiguration;
+import com.github.javaparser.ast.AccessSpecifier;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
@@ -12,12 +14,15 @@ import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.Name;
 import com.github.javaparser.ast.stmt.CatchClause;
 import com.github.javaparser.ast.stmt.ThrowStmt;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.ast.type.Type;
+import com.github.javaparser.resolution.declarations.ResolvedMethodDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedTypeDeclaration;
+import com.github.javaparser.resolution.logic.MethodResolutionLogic;
 import com.github.javaparser.resolution.model.SymbolReference;
 import com.github.javaparser.resolution.types.ResolvedReferenceType;
 import com.github.javaparser.resolution.types.ResolvedType;
@@ -37,6 +42,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /** Resolves catch compatibility conservatively against this scan's source roots. */
@@ -68,6 +74,74 @@ final class ErrorCodeExceptionTypeResolver {
         }
     }
 
+    /** 生成源码缺失时可从 import 确定归属，但不能推断工厂的返回类型。 */
+    record ImportedFactory(Name owner, ResolvedMethodDeclaration method) {
+        String scope() {
+            String outer = owner.getQualifier().map(Name::getIdentifier).orElse("");
+            return !outer.isEmpty() && Character.isUpperCase(outer.charAt(0))
+                    ? outer + "." + owner.getIdentifier() : owner.getIdentifier();
+        }
+    }
+
+    /** JavaParser 会按导入顺序取首个命中。采集和 catch 分析都需要优先使用显式导入。 */
+    static Optional<ImportedFactory> staticImport(MethodCallExpr call) {
+        if (call.getScope().isPresent()) return Optional.empty();
+        String code = call.getNameAsString();
+        for (Node parent = call; parent != null; parent = parent.getParentNode().orElse(null)) {
+            if (parent instanceof TypeDeclaration<?> type && !type.getMethodsByName(code).isEmpty()) {
+                return Optional.empty();
+            }
+        }
+        var unit = call.findCompilationUnit();
+        if (unit.isEmpty()) return Optional.empty();
+        var imports = unit.get().getImports();
+        List<Name> named = imports.stream()
+                .filter(imp -> imp.isStatic() && !imp.isAsterisk() && imp.getName().getIdentifier().equals(code))
+                .flatMap(imp -> imp.getName().getQualifier().stream()).toList();
+        List<Name> owners = named.isEmpty() ? imports.stream()
+                .filter(imp -> imp.isStatic() && imp.isAsterisk()).map(ImportDeclaration::getName).toList() : named;
+        ImportedFactory selected = null;
+        for (Name owner : owners) {
+            ImportedFactory candidate = resolveImport(call, owner, !named.isEmpty());
+            if (candidate == null) continue;
+            if (selected != null && !selected.owner().asString().equals(owner.asString())) return Optional.empty();
+            selected = candidate;
+        }
+        return Optional.ofNullable(selected);
+    }
+
+    private static ImportedFactory resolveImport(MethodCallExpr call, Name owner, boolean named) {
+        try {
+            if (call.getSymbolResolver() instanceof SourceSymbolSolver solver) {
+                var type = solver.types.tryToSolveType(owner.asString());
+                if (type.isSolved()) {
+                    var args = call.getArguments().stream().map(Expression::calculateResolvedType).toList();
+                    var result = MethodResolutionLogic.solveMethodInType(type.getCorrespondingDeclaration(),
+                            call.getNameAsString(), args, true);
+                    if (!result.isSolved()) return null;
+                    var method = result.getCorrespondingDeclaration();
+                    if (!method.isStatic() || method.accessSpecifier() == AccessSpecifier.PRIVATE) return null;
+                    if (method.accessSpecifier() != AccessSpecifier.PUBLIC) {
+                        String callerPackage = call.findCompilationUnit().flatMap(CompilationUnit::getPackageDeclaration)
+                                .map(pkg -> pkg.getNameAsString()).orElse("");
+                        if (!callerPackage.equals(method.getPackageName())) return null;
+                    }
+                    return new ImportedFactory(owner, method);
+                }
+            }
+        } catch (RuntimeException unresolvedSource) {
+            // 业务代码可引用工作区以外的类型，继续按导入声明判断。
+        }
+        // 不把任意工具类的 * 导入当作错误码工厂。
+        String type = owner.getIdentifier();
+        String parent = owner.getQualifier().map(Name::getIdentifier).orElse("");
+        if (named || type.endsWith("Error") || type.endsWith("Errors")
+                || parent.endsWith("Error") || parent.endsWith("Errors")) {
+            return new ImportedFactory(owner, null);
+        }
+        return null;
+    }
+
     Match match(ThrowStmt statement, CatchClause clause) {
         ResolvedType thrownType;
         SourceSymbolSolver sourceSolver = null;
@@ -75,10 +149,14 @@ final class ErrorCodeExceptionTypeResolver {
             if (statement.getSymbolResolver() instanceof SourceSymbolSolver configuredSolver) {
                 sourceSolver = configuredSolver;
             }
-            if (sourceSolver != null && (sourceSolver.hasAmbiguousContext(statement)
-                    || statement.getExpression().isMethodCallExpr()
-                    && sourceSolver.hasAmbiguousFactory(statement.getExpression().asMethodCallExpr()))) {
-                // A type declared in the same compilation unit can bypass the combined solver.
+            var call = statement.getExpression().toMethodCallExpr();
+            if (sourceSolver != null && sourceSolver.hasAmbiguousContext(statement)) {
+                thrownType = null;
+            } else if (sourceSolver != null && call.isPresent() && call.get().getScope().isEmpty()) {
+                var method = staticImport(call.get()).map(ImportedFactory::method);
+                thrownType = method.isPresent() && !sourceSolver.hasAmbiguousHierarchy(method.get().declaringType())
+                        ? method.get().getReturnType() : null;
+            } else if (sourceSolver != null && call.isPresent() && sourceSolver.hasAmbiguousFactory(call.get())) {
                 thrownType = null;
             } else {
                 thrownType = statement.getExpression().calculateResolvedType();
@@ -226,9 +304,6 @@ final class ErrorCodeExceptionTypeResolver {
         private boolean hasAmbiguousFactory(MethodCallExpr factory) {
             if (hasAmbiguousHierarchy(factory.resolve().declaringType())) {
                 return true;
-            }
-            if (factory.getScope().isEmpty()) {
-                return false;
             }
             return hasAmbiguousHierarchy(resolveScopeDeclaration(factory.getScope().get(), factory));
         }

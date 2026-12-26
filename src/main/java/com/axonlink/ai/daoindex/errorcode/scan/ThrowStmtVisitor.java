@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
- * 访问 throw 语句，识别错误码工厂调用 throw &lt;Scope&gt;.X####(...)（X 为任意一个大写字母）。
+ * 访问 throw 语句，识别带限定符或通过 import static 引入的错误码工厂调用。
  * classFqn = pkg + "." + 栈顶（最近一层）具名类简名，与 Neo4jGraphBuilder:556 对齐。
  */
 public class ThrowStmtVisitor extends VoidVisitorAdapter<Void> {
@@ -29,7 +29,7 @@ public class ThrowStmtVisitor extends VoidVisitorAdapter<Void> {
     /**
      * 错误码方法名权威正则：单个大写字母 + 3~4 位数字。
      * 首字母是各域的命名空间而非固定集合——实测有 E/R（存款等）、P（Prnt）、A（Acfp/Agnc）、
-     * B（Bkdf）、D（Dbsp）……故不枚举字母；精度靠结构特征兜底（throw 的必须是带限定符的方法调用）。
+     * B（Bkdf）、D（Dbsp）……故不枚举字母。无前缀的调用必须能确定静态导入来源。
      */
     private static final Pattern CODE = Pattern.compile("^[A-Z]\\d{3,4}$");
 
@@ -108,7 +108,10 @@ public class ThrowStmtVisitor extends VoidVisitorAdapter<Void> {
             super.visit(n, arg);
             return;
         }
-        if (mce.getScope().isEmpty()) {       // 错误码方法必有限定符 Scope
+        var scope = mce.getScope().map(Expression::toString)
+                .or(() -> ErrorCodeExceptionTypeResolver.staticImport(mce)
+                        .map(ErrorCodeExceptionTypeResolver.ImportedFactory::scope));
+        if (scope.isEmpty()) {
             super.visit(n, arg);
             return;
         }
@@ -117,7 +120,6 @@ public class ThrowStmtVisitor extends VoidVisitorAdapter<Void> {
             super.visit(n, arg);
             return;
         }
-        String scope = mce.getScope().get().toString();
         // 栈顶 = 最近一层具名类；兜底为 "<unknown>"，杜绝未处理声明类型导致 "<pkg>.null" 脏 FQN
         String enclosingSimple = classStack.peek() != null ? classStack.peek() : "<unknown>";
         String classFqn = (pkg == null || pkg.isEmpty())
@@ -126,7 +128,7 @@ public class ThrowStmtVisitor extends VoidVisitorAdapter<Void> {
         String method = methodStack.peek() != null ? methodStack.peek() : "<unknown>";
         Integer lineNo = n.getBegin().map(p -> p.line).orElse(null);
         results.add(new ErrorCodeThrow(
-                methodName, scope, cleanThrowText(n), classFqn, method,
+                methodName, scope.get(), cleanThrowText(n), classFqn, method,
                 filePath, lineNo, moduleName, null, null, seq.incrementAndGet()));
         super.visit(n, arg);
     }

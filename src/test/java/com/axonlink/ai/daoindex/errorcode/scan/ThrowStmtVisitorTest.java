@@ -76,6 +76,68 @@ class ThrowStmtVisitorTest {
     }
 
     @Test
+    void staticImportsRestoreFactoryScopesWithoutChangingThrowSites() {
+        List<ErrorCodeThrow> rows = scan("""
+                package com.x;
+                import static com.spdb.ccbs.dept.impl.CoCardEncryptTools.vryPswdWithCount;
+                import static com.spdb.ccbs.dept.resources.errors.DpBnkCardError.Dp08.*;
+                import static com.spdb.ccbs.dept.resources.errors.DpGrpError.Dp06.E1939;
+                import static com.spdb.ccbs.dept.resources.errors.DpQryMntError.Dp03.E2020;
+                class CardQuery {
+                    void check(boolean empty) {
+                        if (empty) throw E3014();
+                        throw E3014(); // 同一个码的另一个抛出位置
+                    }
+                    void group() { throw E1939("group"); }
+                    void query() { throw E2020(); }
+                }
+                """);
+        assertEquals(List.of("E3014", "E3014", "E1939", "E2020"), codes(rows));
+        assertEquals(List.of("DpBnkCardError.Dp08", "DpBnkCardError.Dp08",
+                        "DpGrpError.Dp06", "DpQryMntError.Dp03"),
+                rows.stream().map(ErrorCodeThrow::getErrorScope).toList());
+        assertEquals(List.of(8, 9, 11, 12), rows.stream().map(ErrorCodeThrow::getLineNo).toList());
+        assertEquals("throw E3014();", rows.get(1).getThrowText());
+        assertEquals("com.x.CardQuery", rows.get(1).getClassFqn());
+        assertEquals("check", rows.get(1).getMethodName());
+    }
+
+    @Test
+    void staticImportsRespectCodePatternAndLocalCatchHandling() {
+        List<ErrorCodeThrow> rows = scan("""
+                import static bank.CmError.P123;
+                import static bank.CmError.P12;
+                class Job {
+                    void run() {
+                        try { throw P123(); } catch (Throwable e) { throw P123(e.getMessage()); }
+                    }
+                    void other() { throw P12(); }
+                }
+                """);
+        assertEquals(List.of("P123"), codes(rows));
+        assertEquals("CmError", rows.get(0).getErrorScope());
+        assertEquals("throw P123(e.getMessage());", rows.get(0).getThrowText());
+    }
+
+    @Test
+    void unqualifiedCallsRequireAnUnambiguousStaticImportAndNoLocalShadowing() {
+        assertTrue(scan("class Job { void run() { throw E3014(); } }").isEmpty());
+        assertTrue(scan("import static java.util.Collections.*; class Job { void run() { throw E3014(); } }").isEmpty());
+        assertTrue(scan("""
+                import static bank.CardError.Dp08.*;
+                import static bank.QueryError.Dp01.*;
+                class Job { void run() { throw E3014(); } }
+                """).isEmpty());
+        assertTrue(scan("""
+                import static bank.CardError.Dp08.*;
+                class Job {
+                    RuntimeException E3014() { return new RuntimeException(); }
+                    void run() { throw E3014(); }
+                }
+                """).isEmpty());
+    }
+
+    @Test
     void nonErrorCodeMethodNamesFiltered() {
         // 结构像但方法名不符：两个字母 / 小写字母 / 位数不符（2 位、5 位）都不算错误码
         List<ErrorCodeThrow> rs = scan(
